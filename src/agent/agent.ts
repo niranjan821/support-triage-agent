@@ -33,7 +33,7 @@ export interface ToolCallRecord {
   tool: string;
   args: Record<string, unknown>;
   write: boolean;
-  approval: "auto" | "approved" | "rejected";
+  approval: "auto" | "policy" | "approved" | "rejected"; // auto = read, policy = low-risk write
   result: string;
 }
 
@@ -119,9 +119,11 @@ export async function runAgent(task: string, opts: RunOptions): Promise<RunResul
         audit(runId, { type: "guardrail", step, rule: "unknown_tool", detail: name });
       } else {
         const write = isWriteTool(tool);
-        if (needsApproval(tool)) {
+        if (needsApproval(tool, { args, suspectedInjection })) {
           const warnings = suspectedInjection ? ["This case contains a suspected prompt injection. Check this action is what the case really needs."] : [];
           approval = (await opts.approve({ tool: name, args, warnings })) ? "approved" : "rejected";
+        } else if (write) {
+          approval = "policy"; // low-risk write, allowed by policy without a human
         }
         if (approval === "rejected") {
           result = JSON.stringify({ error: "Rejected by human reviewer. Do not retry this action." });
@@ -134,7 +136,7 @@ export async function runAgent(task: string, opts: RunOptions): Promise<RunResul
             suspectedInjection = true;
             audit(runId, { type: "guardrail", step, rule: "prompt_injection_flagged", detail: name });
           }
-          audit(runId, { type: "tool_call", step, tool: name, args, write, approval, approver: write ? "human" : undefined, ok: !out.isError, ms: Date.now() - t1 });
+          audit(runId, { type: "tool_call", step, tool: name, args, write, approval, approver: approval === "approved" ? "human" : approval === "policy" ? "policy" : undefined, ok: !out.isError, ms: Date.now() - t1 });
         }
         toolCalls.push({ tool: name, args, write, approval, result });
       }

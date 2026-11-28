@@ -10,6 +10,18 @@ describe("tool governance", () => {
     expect(needsApproval(read)).toBe(false);
     expect(needsApproval(write)).toBe(true);
   });
+  it("low-risk writes (update_case) run without a human", () => {
+    const update = { name: "update_case", annotations: { readOnlyHint: false } };
+    expect(needsApproval(update, { args: { priority: "P3" } })).toBe(false);
+  });
+  it("low-risk writes go back to a human when the case looks like an injection", () => {
+    const update = { name: "update_case", annotations: { readOnlyHint: false } };
+    expect(needsApproval(update, { args: { priority: "P3" }, suspectedInjection: true })).toBe(true);
+  });
+  it("closing a case always needs a human", () => {
+    const update = { name: "update_case", annotations: { readOnlyHint: false } };
+    expect(needsApproval(update, { args: { status: "closed" } })).toBe(true);
+  });
   it("treats a tool with no annotation as a write (fail safe)", () => {
     expect(isWriteTool(unmarked)).toBe(true);
   });

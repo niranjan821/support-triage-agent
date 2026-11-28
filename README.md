@@ -25,7 +25,9 @@ flowchart LR
 2. **Tools live in an MCP server** (`src/mcp/server.ts`): 5 read tools (`get_case`, `get_account`, `list_open_cases`, `search_accounts`, `search_knowledge_base`) and 3 write tools (`update_case`, `send_reply`, `escalate_case`). Because it's MCP, the same server also works in Claude Desktop, Claude Code or Cursor. Swapping SQLite for Salesforce only changes `src/crm/repo.ts`.
 3. **RAG** (`src/rag/store.ts`): help-center articles are split by section, embedded with `gemini-embedding-001`, and searched by cosine similarity. Each result carries its source ID (`KB-003`), so answers can cite it. If the best match is weak, the tool reports it so the agent says "not documented" instead of guessing.
 4. **Governance** (`src/policy.ts`) is enforced in code, not just in the prompt:
-   - Read tools run automatically. **Every write needs a human "yes"**. A tool with no read-only marking is treated as a write (fail safe).
+   - **Risk tiers.** Read tools run automatically. Low-risk writes (`update_case`: priority, category, internal note; internal and easy to undo) run under policy. **Customer-facing writes (`send_reply`) and hand-offs (`escalate_case`) need a human "yes"**. Configure with `AUTO_APPROVE_TOOLS`.
+   - Low-risk writes go back to a human when the case looks like a prompt injection, or when they would close a case.
+   - A tool with no read-only marking is treated as a write (fail safe).
    - `--readonly` mode never shows the write tools to the model at all.
    - Customer text is flagged when it looks like a **prompt injection**, and the approver sees a warning.
    - Step limit and **token budget** per run.
@@ -59,7 +61,7 @@ npm test                      # unit tests, no API key needed
 ## Design decisions and trade-offs
 
 - **Agent vs workflow.** Triage needs different steps for different cases, so an agent (the model picks the tools) fits. For fixed, high-stakes pipelines (e.g. extracting prices from catalogs) I'd use a workflow with fixed steps and human checkpoints instead: easier to test and to predict.
-- **Approval on writes, not reads.** Reads are cheap and safe, and approving them would slow everyone down. Writes reach customers or change records, so a person approves each one. With good eval results, low-risk writes (e.g. setting the category) could be auto-approved later.
+- **Approval by risk, not for everything.** Approving every action trains people to click "yes" without reading. Reads and internal, reversible writes run on their own; anything a customer sees or another team acts on waits for a person. As eval results build trust, more tools can move to the auto tier, one at a time.
 - **Rules in code, not just the prompt.** A prompt can be ignored or injected; `policy.ts` can't. The prompt explains *why*, and the code enforces *what*.
 - **Evals check the database, not only the text.** An agent can *say* it escalated without doing it.
 - **Model-agnostic.** The tools are MCP and the model call sits in one file, so moving to Claude, Azure OpenAI or Agentforce actions is a contained change.

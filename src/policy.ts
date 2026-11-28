@@ -18,9 +18,27 @@ export function allowedTools<T extends ToolInfo>(tools: T[], mode: Mode): T[] {
   return mode === "readonly" ? tools.filter((t) => !isWriteTool(t)) : tools;
 }
 
-/** Every write goes to a human first. Reads run on their own. */
-export function needsApproval(tool: ToolInfo) {
-  return isWriteTool(tool);
+// Risk tiers for writes:
+// - Low risk (internal only, easy to undo): runs without a human. By default that's
+//   update_case, e.g. setting priority/category or adding an internal note.
+// - Everything else (emails to customers, hand-offs to other teams): a human approves.
+// Set AUTO_APPROVE_TOOLS= (empty) in .env to require approval for every write again.
+export const AUTO_APPROVED_WRITES = new Set(
+  (process.env.AUTO_APPROVE_TOOLS ?? "update_case").split(",").map((s) => s.trim()).filter(Boolean),
+);
+
+export interface ApprovalContext {
+  args?: Record<string, unknown>;
+  suspectedInjection?: boolean;
+}
+
+/** Reads never need approval. Writes do, unless they are low risk AND nothing looks suspicious. */
+export function needsApproval(tool: ToolInfo, ctx: ApprovalContext = {}) {
+  if (!isWriteTool(tool)) return false;
+  if (!AUTO_APPROVED_WRITES.has(tool.name)) return true;
+  if (ctx.suspectedInjection) return true; // the case may be steering the agent: back to a human
+  if (ctx.args?.status === "closed") return true; // closing a case is not low risk
+  return false;
 }
 
 export interface Limits {
