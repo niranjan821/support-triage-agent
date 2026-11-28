@@ -1,0 +1,31 @@
+{
+  "name": "support-triage-agent",
+  "version": "1.0.0",
+  "scripts": {
+    "seed": "tsx --no-warnings src/crm/seed.ts",
+    "index": "tsx --no-warnings src/rag/build-index.ts",
+    "setup": "npm run seed && npm run index",
+    "triage": "tsx --no-warnings src/cli.ts triage",
+    "chat": "tsx --no-warnings src/cli.ts chat",
+    "mcp": "tsx --no-warnings src/mcp/server.ts",
+    "eval": "tsx --no-warnings evals/run.ts",
+    "test": "vitest run",
+    "typecheck": "tsc"
+  },
+  "license": "ISC",
+  "description": "A support-case triage agent: Gemini + MCP tools over a CRM, RAG over a help center, human approval for every write, audit log and evals.",
+  "dependencies": {
+    "@google/genai": "^3.6.1",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "dotenv": "^18.0.10",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  },
+  "type": "module",
+  "private": true
+}

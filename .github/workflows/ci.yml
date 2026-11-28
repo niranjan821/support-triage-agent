@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+  # Regression evals against the real model. Runs on main (and on demand)
+  # when the GEMINI_API_KEY secret is set. Fails the build if the pass rate
+  # drops below the threshold, so a prompt or model change can't quietly
+  # make the agent worse.
+  evals:
+    needs: test
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - name: Skip if no API key
+        id: key
+        run: echo "present=$([ -n "$GEMINI_API_KEY" ] && echo yes || echo no)" >> "$GITHUB_OUTPUT"
+      - if: steps.key.outputs.present == 'yes'
+        run: npm run setup && npm run eval
+      - if: always() && steps.key.outputs.present == 'yes'
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-results
+          path: |
+            evals/results/latest.json
+            logs/audit.jsonl

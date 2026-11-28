@@ -1,0 +1,6 @@
+node_modules
+.env
+data/crm.db
+data/kb-index.json
+logs/*.jsonl
+evals/results
