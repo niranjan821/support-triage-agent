@@ -4,3 +4,6 @@ data/crm.db
 data/kb-index.json
 logs/*.jsonl
 evals/results
+
+# Personal Claude Code notes
+CLAUDE.local.md
