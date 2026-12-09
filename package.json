@@ -4,7 +4,8 @@
   "scripts": {
     "seed": "tsx --no-warnings src/crm/seed.ts",
     "index": "tsx --no-warnings src/rag/build-index.ts",
-    "setup": "npm run seed && npm run index",
+    "db:migrate": "tsx --no-warnings src/db/migrate.ts",
+    "setup": "npm run seed && npm run db:migrate && npm run index",
     "triage": "tsx --no-warnings src/cli.ts triage",
     "chat": "tsx --no-warnings src/cli.ts chat",
     "mcp": "tsx --no-warnings src/mcp/server.ts",
@@ -15,13 +16,16 @@
   "license": "ISC",
   "description": "A support-case triage agent: Gemini + MCP tools over a CRM, RAG over a help center, human approval for every write, audit log and evals.",
   "dependencies": {
+    "@electric-sql/pglite": "^0.6.3",
     "@google/genai": "^3.6.1",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "dotenv": "^18.0.10",
+    "pg": "^8.23.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "@types/pg": "^8.23.1",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"

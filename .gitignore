@@ -2,6 +2,7 @@ node_modules
 .env
 data/crm.db
 data/kb-index.json
+data/pglite/
 logs/*.jsonl
 evals/results
 

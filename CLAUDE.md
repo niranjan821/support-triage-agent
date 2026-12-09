@@ -7,6 +7,8 @@ AI agent that triages support cases for Ledgerly, a fictional invoicing SaaS. It
 - `src/policy.ts`: risk-tier approval rules and guardrails, enforced in code
 - `src/rag/`: embedding index and search
 - `src/crm/`: SQLite repo and seed data
+- `src/db/`: Postgres client for saved run state (Neon if `DATABASE_URL` is set, else PGlite in `data/pglite`, in memory in tests) and the migration runner
+- `db/migrations/`: numbered plain SQL files, applied in order
 - `evals/`: scenario evals (code checks plus an LLM judge); CI fails below an 85% pass rate
 
 ## Commands
@@ -14,7 +16,8 @@ AI agent that triages support cases for Ledgerly, a fictional invoicing SaaS. It
 ```bash
 npm install
 cp .env.example .env          # needs a Gemini API key
-npm run setup                 # seed CRM + build KB index
+npm run setup                 # seed CRM + migrate run-state DB + build KB index
+npm run db:migrate            # apply new db/migrations/*.sql
 npm run triage -- CASE-1004   # add --readonly to block writes
 npm run chat
 npm run mcp                   # run the MCP server alone
@@ -26,3 +29,9 @@ npm run typecheck
 ## Goal
 
 It should look and behave like a production system: pausable runs with saved state, a web UI with a live architecture view, and deployable. Deployment target: GCP Cloud Run.
+
+Design documents live in `docs/design/`. Read the relevant one before changing that area.
+
+## Roadmap
+
+High-level work is tracked in the Todoist project `triage-agent`. When starting or finishing a piece of work, update the matching task there (add a task for new high-level work, complete it when it's done and reviewed).

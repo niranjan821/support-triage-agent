@@ -1,0 +1,206 @@
+# Design: pausable and resumable agent runs
+
+**Status:** approved, not built yet · **Date:** 2026-12-09
+
+## Problem
+
+`runAgent()` in `src/agent/agent.ts` is one loop held in memory. When a write needs a human, it `await`s the approver (today a terminal prompt). The run only waits while the process is alive. If nobody answers, or the process restarts, the run is lost.
+
+That is not acceptable for the target setup:
+
+- **Approvers are not always there.** A run that needs a "yes" at 2 a.m. must wait until morning without holding a process open.
+- **Cloud Run instances are stateless and disposable.** Memory and local disk are gone when an instance scales down, which happens all the time.
+- **The web UI** (approvals panel, live architecture view) needs runs and approvals it can list and act on from any instance.
+
+## Goal
+
+A run is a record in the database that moves through states, with a checkpoint after every step. No code waits on a human. A decision is a database write that triggers the next step.
+
+Out of scope for this change: the web UI, live event streaming, moving the CRM off SQLite, auth for approvers.
+
+## Decisions
+
+| # | Decision | Chosen | Why |
+|---|---|---|---|
+| 1 | Where state lives | **Neon (serverless Postgres)** in production, **PGlite** (Postgres running inside Node) in tests and local dev | Real Postgres, free tier, one SQL dialect everywhere. Chosen over Supabase: we only need Postgres, and Neon wakes itself on the next connection, where a Supabase free project pauses after a week and must be restored by hand. We use a plain Postgres driver, so moving to Supabase or Cloud SQL is a connection string. |
+| 2 | What triggers a resume | **Direct call for now**, through `scheduleAdvance(runId)` | Simple to run locally. At deploy time only `scheduleAdvance` changes, to enqueue a Cloud Tasks job. |
+| 3 | Grouping approvals | **One approval set per model turn** | Calls in one turn can't depend on each other's results, so it's safe to decide them together, and the approver sees the whole plan. |
+| 4 | Approval expiry | **Configurable, default 24h**, changeable from the approver panel (and CLI). A change applies to **new** approvals only: `expires_at` is fixed when a set is created. | Lets the demo show what happens when an approval expires. Fixed deadlines mean an approver is never surprised by one moving. |
+| 5 | Sector | **Finance** (deepen Ledgerly) | Not part of this change. Recorded here because it affects the sample data later. |
+
+| 6 | Migrations | **Plain SQL files** in `db/migrations/` with a small runner that records applied files in a `schema_migrations` table | No extra tooling, and easy to explain. |
+| 7 | CRM storage | Stays SQLite for now. **Moves into Neon as part of the deploy work.** | On Cloud Run each instance would otherwise have its own copy that resets. |
+
+### Neon notes
+
+- Cloud Run connects with Neon's **pooled connection string** (the host name with `-pooler`), because many short-lived instances would otherwise use up direct connections. Migrations use the direct (unpooled) string.
+- Free-tier compute **shuts down after about 5 minutes idle and wakes on the next connection.** The first query after that is a little slower, nothing to do by hand.
+- **Branching:** a full copy of the database in seconds. Later we can give each CI run or PR its own branch.
+- Free-tier limits change. Check them when creating the project; a demo uses a tiny fraction.
+
+## States
+
+```
+            ┌──────────── all approvals in the set decided ───────────┐
+            ▼                                                         │
+queued ─► running ──(a write needs a human)──► awaiting_approval ─────┘
+            │
+            └─► done | failed | step_limit | token_limit
+```
+
+- An **expired** approval counts as a rejection. The run continues and the model is told "approval expired after 24h with no decision".
+- A run that can't continue safely (for example a tool it was offered has disappeared) ends `failed` with a reason.
+
+## Data model
+
+```sql
+create table runs (
+  id                  text primary key,
+  task                text not null,
+  mode                text not null,              -- full | readonly
+  status              text not null,              -- see "States"
+  step                int  not null default 0,
+  contents            jsonb not null,             -- full Gemini conversation, incl. thought signatures
+  pending_turn        jsonb,                      -- the paused turn: its calls and the results so far
+  tool_calls          jsonb not null default '[]',
+  total_tokens        int  not null default 0,
+  suspected_injection boolean not null default false,
+  prompt_version      text not null,
+  tools_offered       text[] not null,
+  answer              text,
+  error               text,
+  lease_owner         text,
+  lease_until         timestamptz,
+  version             int  not null default 0,    -- bumped on every save (optimistic lock)
+  created_at          timestamptz not null default now(),
+  updated_at          timestamptz not null default now()
+);
+
+create table approvals (
+  id          text primary key,
+  run_id      text not null references runs(id),
+  step        int  not null,
+  call_index  int  not null,                      -- position in the model turn
+  call_id     text,                               -- Gemini function call id
+  tool        text not null,
+  args        jsonb not null,                     -- frozen: exactly what runs if approved
+  warnings    jsonb not null default '[]',
+  status      text not null default 'pending',    -- pending | approved | rejected | expired
+  reason      text,                               -- optional, sent back to the model on reject
+  decided_by  text,
+  decided_at  timestamptz,
+  expires_at  timestamptz not null,
+  created_at  timestamptz not null default now()
+);
+
+create table run_events (                         -- append-only; feeds the live UI later, replaces audit.jsonl
+  id      bigserial primary key,
+  run_id  text not null references runs(id),
+  ts      timestamptz not null default now(),
+  type    text not null,
+  data    jsonb not null
+);
+
+create table settings (
+  key        text primary key,                    -- e.g. approval_expiry_seconds
+  value      jsonb not null,
+  updated_at timestamptz not null default now()
+);
+```
+
+Emails and phone numbers in `run_events` are masked with `redactPii`, as in the audit log today.
+
+## How a run moves
+
+### `advanceRun(runId)`
+
+The old loop becomes a function that **does as much as it can, saves, and returns**:
+
+1. **Claim the lease:** `update runs set lease_owner = $me, lease_until = now() + 60s where id = $id and (lease_until is null or lease_until < now()) and status in ('queued', 'running')`. If no row changed, another worker has it: return.
+2. **Reconnect to MCP** and load the tool list. If a tool in `tools_offered` is missing, end the run as `failed` (fail safe).
+3. **Finish a paused turn first,** if `pending_turn` is set: run the approved calls with their frozen args, turn rejected and expired ones into error results (with the reason), and send the whole turn's results to the model together.
+4. **Loop over steps:** call the model, then save a checkpoint. Run auto-approved calls (reads, and low-risk writes allowed by policy), saving each result. If any call in the turn needs a human:
+   - insert one `approvals` row per call, all with the same `expires_at`
+   - save `pending_turn` and set status `awaiting_approval`
+   - release the lease and return. The process is now free and can even shut down.
+5. **Finish:** on a final answer or a limit, save the status and answer, and release the lease.
+
+The lease is renewed on every step, so a long run isn't taken over mid-step.
+
+### Deciding
+
+`decide(approvalId, decision, { by, reason })` runs in one transaction:
+
+1. `update approvals set status = $decision, ... where id = $id and status = 'pending' and expires_at > now()`. Zero rows means someone already decided or it expired: report that and stop.
+2. If no approval in this run's set is still `pending`: set the run to `running` and call `scheduleAdvance(runId)` after the commit.
+
+### Expiry
+
+Cloud Run scales to zero, so there's no always-on timer. Expiry is enforced **lazily** plus a **sweep**:
+
+- Any read of approvals (panel, CLI) and `decide()` first mark overdue `pending` approvals as `expired`, and schedule their runs.
+- `sweep()` does the same for all runs. It runs on server start, and in production on a Cloud Scheduler call (for example every 5 minutes).
+
+The expiry setting is stored in `settings.approval_expiry_seconds` (default `86400`). The approver panel has a control with presets (1 min, 5 min, 1 h, 24 h) and a custom value. CLI: `npm run settings -- approval-expiry 2m`.
+
+## The hard parts
+
+1. **Several tool calls in one turn.** Gemini expects all of a turn's results back in one message. We run the auto calls right away and save their results in `pending_turn`, then pause on the calls that need approval as a single set.
+2. **Never running a write twice.** If the process crashes after `send_reply` ran but before the checkpoint saved, a resume would send the email again. Each write gets an **idempotency key** `runId:step:callIndex`, passed in the MCP request's `_meta` (the model never sees or controls it). The call is marked `executing` in `pending_turn` before it runs. The MCP server records keys in a `processed_actions` table in the same transaction as the write, and returns the stored result for a key it has already seen.
+3. **Races.** Two approvers clicking at once: the conditional update in `decide()` lets only one win. Two instances resuming the same run: the lease lets only one advance it.
+4. **Stale approvals.** Before running an approved write, check the case is still open. If it isn't, return an error result to the model instead of writing.
+5. **Restarts.** The MCP connection isn't saved; it reconnects on every `advanceRun`. `sweep()` also picks up runs left `running` with an expired lease (the worker died) and schedules them again.
+6. **Changing code under a paused run.** Each run stores its `prompt_version` and `tools_offered`, so we can tell what it was started with. Runs keep their original system prompt.
+
+## CLI (before the web UI exists)
+
+```bash
+npm run triage -- CASE-1004          # starts a run; pauses if approval is needed
+npm run runs                         # list runs and pending approvals
+npm run approve -- <approvalId>
+npm run reject  -- <approvalId> --reason "too vague"
+npm run settings -- approval-expiry 2m
+```
+
+In an interactive terminal, `triage` still asks right away. That's the same `decide()` call the panel will make.
+
+**Demo:** triage a case, kill the process while it waits, approve from another terminal, and watch the run finish. Then set expiry to 1 minute, start another run, wait, and watch it continue with "approval expired".
+
+## Code layout
+
+```
+db/migrations/001_runs.sql
+src/db/client.ts          Postgres driver (Neon) or PGlite, chosen by env
+src/runs/store.ts         load/save runs, leases, events
+src/runs/advance.ts       advanceRun: the step loop
+src/runs/approvals.ts     createApprovalSet, decide, expire, sweep
+src/runs/schedule.ts      scheduleAdvance: direct call now, Cloud Tasks later
+src/agent/agent.ts        prompt, model call and tool execution, used by advance.ts
+```
+
+## Tests
+
+A fake model and fake CRM, so no API key is needed:
+
+- pause, then resume with a **new store instance** (proves state really persisted)
+- crash after a write and before the checkpoint: the write happens once
+- two `decide()` calls racing on the same approval: one wins
+- two `advanceRun()` calls racing on the same run: one advances
+- approval expires: the model gets the expiry message and the run continues
+- mixed set: one approved, one rejected with a reason
+- the existing evals still pass, plus a new eval that pauses and resumes
+
+## Build order
+
+1. ✅ Migration, `src/db/client.ts` with PGlite for tests (Neon project created at demo/deploy time)
+2. `store.ts` and the state machine, tested with the fake model
+3. Move the loop into `advanceRun` (behaviour unchanged, evals still pass)
+4. Approval sets, `decide()`, rejection reasons
+5. Idempotency keys in the MCP write tools
+6. Expiry, settings and sweep
+7. CLI commands and the demo
+8. Pause/resume eval
+
+## Open questions
+
+None right now. Earlier ones are answered in "Decisions" (rows 4, 6 and 7).
