@@ -1,0 +1,213 @@
+// Reads and writes runs, and enforces the lease rules.
+//
+// - claimLease: one atomic UPDATE takes the lease only if it's free or expired.
+// - Every save is fenced: it applies only if this runner still holds the lease
+//   AND the run's version hasn't moved since it was loaded. Otherwise it throws
+//   LeaseLostError and the runner must drop its work.
+// - Times come from the database (now()), never from the runner's clock.
+//
+// Design: docs/design/pausable-runs.md, "Leases and fencing" and "Who picks up a run".
+import os from "node:os";
+import { randomBytes } from "node:crypto";
+import type { Db, Queryable } from "../db/client.js";
+import { redactPii } from "../policy.js";
+import { assertTransition, FINAL_STATUSES } from "./state.js";
+import type { NewRun, Run, RunChanges, RunEvent, RunStatus } from "./types.js";
+
+export const LEASE_SECONDS = Number(process.env.LEASE_SECONDS ?? 60);
+
+/** Names this process as a lease owner. On Cloud Run the hostname says which instance it was. */
+export const WORKER_ID = `${os.hostname()}-${process.pid}-${randomBytes(3).toString("hex")}`;
+
+export class LeaseLostError extends Error {
+  constructor(readonly runId: string, readonly owner: string | null) {
+    super(`Run ${runId}: lease lost by ${owner ?? "(no owner)"}. Another runner has taken over or the run changed.`);
+    this.name = "LeaseLostError";
+  }
+}
+
+/** Short, typeable ids (for `npm run approve -- run_...`). 60 random bits: collisions are negligible. */
+export const newId = (prefix: string) => `${prefix}_${randomBytes(8).toString("base64url").slice(0, 10)}`;
+
+interface RunRow {
+  id: string;
+  task: string;
+  mode: Run["mode"];
+  status: RunStatus;
+  step: number;
+  contents: unknown[];
+  pending_turn: unknown | null;
+  tool_calls: unknown[];
+  total_tokens: number;
+  suspected_injection: boolean;
+  prompt_version: string;
+  tools_offered: string[];
+  answer: string | null;
+  error: string | null;
+  lease_owner: string | null;
+  lease_until: Date | null;
+  version: number;
+  created_at: Date;
+  updated_at: Date;
+}
+
+const toRun = (r: RunRow): Run => ({
+  id: r.id,
+  task: r.task,
+  mode: r.mode,
+  status: r.status,
+  step: r.step,
+  contents: r.contents,
+  pendingTurn: r.pending_turn,
+  toolCalls: r.tool_calls,
+  totalTokens: r.total_tokens,
+  suspectedInjection: r.suspected_injection,
+  promptVersion: r.prompt_version,
+  toolsOffered: r.tools_offered,
+  answer: r.answer,
+  error: r.error,
+  leaseOwner: r.lease_owner,
+  leaseUntil: r.lease_until,
+  version: r.version,
+  createdAt: r.created_at,
+  updatedAt: r.updated_at,
+});
+
+// The only columns a save may set, and whether they hold JSON. A fixed list, so
+// building the SET clause from it can't inject SQL.
+const CHANGE_COLUMNS: Record<keyof RunChanges, { column: string; json: boolean }> = {
+  step: { column: "step", json: false },
+  contents: { column: "contents", json: true },
+  pendingTurn: { column: "pending_turn", json: true },
+  toolCalls: { column: "tool_calls", json: true },
+  totalTokens: { column: "total_tokens", json: false },
+  suspectedInjection: { column: "suspected_injection", json: false },
+  answer: { column: "answer", json: false },
+  error: { column: "error", json: false },
+};
+
+export async function createRun(db: Db, input: NewRun): Promise<Run> {
+  const [row] = await db.query<RunRow>(
+    `insert into runs (id, task, mode, status, contents, prompt_version, tools_offered)
+     values ($1, $2, $3, 'queued', $4::jsonb, $5, $6)
+     returning *`,
+    [newId("run"), input.task, input.mode, JSON.stringify(input.contents), input.promptVersion, input.toolsOffered],
+  );
+  return toRun(row);
+}
+
+export async function getRun(db: Queryable, id: string): Promise<Run | null> {
+  const [row] = await db.query<RunRow>("select * from runs where id = $1", [id]);
+  return row ? toRun(row) : null;
+}
+
+export async function listRuns(db: Queryable, opts: { status?: RunStatus; limit?: number } = {}): Promise<Run[]> {
+  const rows = await db.query<RunRow>(
+    `select * from runs where ($1::text is null or status = $1) order by created_at desc limit $2`,
+    [opts.status ?? null, opts.limit ?? 50],
+  );
+  return rows.map(toRun);
+}
+
+/**
+ * Take the lease on a run, if nobody holds it or the holder's lease ran out.
+ * Checking and taking happen in ONE statement, so two runners racing can't both win.
+ * Returns the run (status now 'running', version bumped), or null if someone else has it
+ * or the run isn't in a state to be advanced.
+ */
+export async function claimLease(db: Db, runId: string, owner = WORKER_ID, seconds = LEASE_SECONDS): Promise<Run | null> {
+  const [row] = await db.query<RunRow>(
+    `update runs
+     set lease_owner = $2,
+         lease_until = now() + make_interval(secs => $3),
+         status = 'running',
+         version = version + 1,
+         updated_at = now()
+     where id = $1
+       and status in ('queued', 'running')
+       and (lease_until is null or lease_until < now())
+     returning *`,
+    [runId, owner, seconds],
+  );
+  return row ? toRun(row) : null;
+}
+
+/** Save progress after a step and renew the lease. Fenced: throws LeaseLostError if this runner lost the run. */
+export function saveCheckpoint(db: Db, run: Run, changes: RunChanges, events: RunEvent[] = []): Promise<Run> {
+  return fencedSave(db, run, { changes, events, release: false });
+}
+
+/** Pause for approval or finish the run, and release the lease so any runner can pick it up next. Fenced. */
+export function pauseOrFinish(
+  db: Db,
+  run: Run,
+  status: "awaiting_approval" | "done" | "failed" | "step_limit" | "token_limit",
+  changes: RunChanges = {},
+  events: RunEvent[] = [],
+): Promise<Run> {
+  return fencedSave(db, run, { changes, events, status, release: true });
+}
+
+async function fencedSave(
+  db: Db,
+  run: Run,
+  opts: { changes: RunChanges; events: RunEvent[]; status?: RunStatus; release: boolean },
+): Promise<Run> {
+  if (!run.leaseOwner) throw new LeaseLostError(run.id, null); // never claimed: nothing to save with
+  if (opts.status) assertTransition(run.status, opts.status);
+
+  const params: unknown[] = [run.id, run.leaseOwner, run.version];
+  const sets: string[] = [];
+  for (const [key, value] of Object.entries(opts.changes)) {
+    if (value === undefined) continue;
+    const col = CHANGE_COLUMNS[key as keyof RunChanges];
+    if (!col) throw new Error(`Unknown run field: ${key}`);
+    params.push(col.json && value !== null ? JSON.stringify(value) : value);
+    sets.push(`${col.column} = $${params.length}${col.json ? "::jsonb" : ""}`);
+  }
+  if (opts.status) {
+    params.push(opts.status);
+    sets.push(`status = $${params.length}`);
+  }
+  if (opts.release) {
+    sets.push("lease_owner = null", "lease_until = null");
+  } else {
+    params.push(LEASE_SECONDS);
+    sets.push(`lease_until = now() + make_interval(secs => $${params.length})`);
+  }
+  sets.push("version = version + 1", "updated_at = now()");
+
+  // The checkpoint and its events commit together: if the save is turned away,
+  // the events are thrown away too, so the log never shows a step that didn't happen.
+  return db.transaction(async (tx) => {
+    // Fence: same owner AND same version as when this runner loaded the run.
+    // (An expired lease that nobody else has claimed still passes: owner and
+    // version are unchanged, so no one else has touched the run.)
+    const [row] = await tx.query<RunRow>(
+      `update runs set ${sets.join(", ")}
+       where id = $1 and lease_owner = $2 and version = $3
+       returning *`,
+      params,
+    );
+    if (!row) throw new LeaseLostError(run.id, run.leaseOwner);
+    await appendEvents(tx, run.id, opts.events);
+    return toRun(row);
+  });
+}
+
+/** Append to the run's event log, with emails and phone numbers masked. */
+export async function appendEvents(tx: Queryable, runId: string, events: RunEvent[]) {
+  for (const e of events) {
+    await tx.query("insert into run_events (run_id, type, data) values ($1, $2, $3::jsonb)", [
+      runId,
+      e.type,
+      redactPii(JSON.stringify(e.data)),
+    ]);
+  }
+}
+
+export async function listEvents(db: Queryable, runId: string): Promise<(RunEvent & { ts: Date })[]> {
+  return db.query("select type, data, ts from run_events where run_id = $1 order by id", [runId]);
+}
+
+export const isFinal = (run: Run) => FINAL_STATUSES.has(run.status);

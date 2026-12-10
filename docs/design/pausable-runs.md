@@ -127,6 +127,49 @@ The old loop becomes a function that **does as much as it can, saves, and return
 
 The lease is renewed on every step, so a long run isn't taken over mid-step.
 
+### Leases and fencing
+
+A lease is a lock with an expiry, stored on the run (`lease_owner`, `lease_until`). Only the lease holder may advance a run.
+
+- **Taking it is one atomic statement.** The `update ... where lease is free` in step 1 checks and takes in one go. Postgres locks the row while it checks the `where`, so when two workers race, the second one re-checks after the first commits, finds the lease taken, and gets 0 rows. A separate `select` then `update` would leave a gap where both see "free".
+- **It expires because workers die.** If a Cloud Run instance is killed mid-step, nobody releases its lease. After `lease_until` passes, the sweep (or the next trigger) can take the run over and continue from the last checkpoint.
+- **It's renewed after every step,** only by its owner: `update runs set lease_until = now() + 60s where id = $id and lease_owner = $me`. Each step must fit inside the lease. Model calls time out at 30s (`MODEL_TIMEOUT_MS`), so 60s is safe.
+- **It's released on pause or finish,** so the next worker doesn't wait for it to run out.
+- **Times come from the database (`now()`), never from the worker's clock,** so instances with drifting clocks still agree.
+
+**Fencing: a worker that is slow, not dead.** A lease alone isn't enough:
+
+```
+10:00:00  A takes the lease and calls Gemini
+10:00:05  A's process freezes (long GC pause, CPU starved by Cloud Run)
+10:01:00  A's lease runs out
+10:01:05  B takes the lease and advances the run to step 4
+10:01:30  A wakes up, finishes its old step 3 and saves: it would overwrite B's step 4
+```
+
+A doesn't know it lost the lease. So **every save is fenced**: it only applies if the worker still owns the run *and* the run hasn't changed since it was loaded.
+
+```sql
+update runs set contents = $contents, step = $step, version = version + 1, ...
+where id = $id and lease_owner = $me and version = $loadedVersion;
+```
+
+0 rows means the lease was lost: the worker throws `LeaseLostError`, drops its work and stops. `version` is the **fencing token**: the database turns away the stale worker, without trusting the worker's own sense of time.
+
+The lease can't stop stale A from having already *run a write* before its save was turned away. That gap is covered by **idempotency keys** (see "The hard parts"): when B retries the same call, the CRM returns the stored result instead of writing again. The lease prevents most double work; idempotency covers what the lease can't.
+
+### Who picks up a run
+
+- **A run has no permanent owner.** The lease is held only while a runner is advancing it, and it is released on pause. A run awaiting approval has no owner. After `decide()`, whichever runner gets the trigger claims the free lease. All the state it needs is in the database, and the runner that paused it may no longer exist.
+- **A failed claim means someone else is advancing it right now** (for example duplicate triggers from `decide()` and the sweep). The loser exits; the winner reads the latest state, so nothing is lost.
+- **Nothing happens by itself when a lease expires.** Something must come looking:
+  - **Sweep (safety net):** finds runs in `queued` or `running` whose lease is empty or expired, and calls `scheduleAdvance` for each. Locally: on server start and on a timer. On Cloud Run: **Cloud Scheduler** calls `/internal/sweep` every few minutes (an in-process timer gets little CPU between requests).
+  - **Cloud Tasks retries (main path once deployed):** if the runner handling a task dies, the task doesn't succeed and Cloud Tasks retries it. The minimum retry backoff is set longer than the lease, so the retry finds it expired and claims it.
+  - Worst-case recovery is about lease length + sweep interval (e.g. 60s + 5 min).
+- **Triggers are at-least-once.** `decide()`, the sweep and retries may all fire for the same run. The claim makes repeats harmless, so we never need "exactly once" delivery.
+
+**Why not a database row lock (`select ... for update`)?** A row lock lasts only as long as its transaction, on one connection. Holding a transaction open across a 5–30s model call would tie up a connection per active run (Neon's pooler wants short transactions) and block other work. A lease is just data in a row: no open connection needed, it works across instances, and it clears itself when a worker dies.
+
 ### Deciding
 
 `decide(approvalId, decision, { by, reason })` runs in one transaction:
@@ -171,6 +214,8 @@ In an interactive terminal, `triage` still asks right away. That's the same `dec
 ```
 db/migrations/001_runs.sql
 src/db/client.ts          Postgres driver (Neon) or PGlite, chosen by env
+src/runs/types.ts         Run and RunStatus types
+src/runs/state.ts         allowed status changes
 src/runs/store.ts         load/save runs, leases, events
 src/runs/advance.ts       advanceRun: the step loop
 src/runs/approvals.ts     createApprovalSet, decide, expire, sweep
@@ -193,8 +238,8 @@ A fake model and fake CRM, so no API key is needed:
 ## Build order
 
 1. ✅ Migration, `src/db/client.ts` with PGlite for tests (Neon project created at demo/deploy time)
-2. `store.ts` and the state machine, tested with the fake model
-3. Move the loop into `advanceRun` (behaviour unchanged, evals still pass)
+2. ✅ `store.ts` (claim, fenced saves, pause/finish, events) and the status rules in `state.ts`, tested against PGlite
+3. Move the loop into `advanceRun` behind a model interface (fake model in tests, Gemini for real); behaviour unchanged, evals still pass
 4. Approval sets, `decide()`, rejection reasons
 5. Idempotency keys in the MCP write tools
 6. Expiry, settings and sweep
