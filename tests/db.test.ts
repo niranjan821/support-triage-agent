@@ -15,7 +15,7 @@ afterEach(async () => {
 
 describe("migrations", () => {
   it("create the run tables on an empty database", async () => {
-    expect(await migrate(db)).toEqual(["001_runs.sql"]);
+    expect(await migrate(db)).toEqual(["001_runs.sql", "002_run_system_prompt.sql"]);
     const tables = await db.query<{ table_name: string }>(
       "select table_name from information_schema.tables where table_schema = 'public' order by table_name",
     );
@@ -51,8 +51,8 @@ describe("schema rules", () => {
   beforeEach(async () => {
     await migrate(db);
     await db.query(
-      `insert into runs (id, task, mode, status, contents, prompt_version, tools_offered)
-       values ('r1', 'Triage CASE-1004', 'full', 'running', '[]', 'v1', array['get_case'])`,
+      `insert into runs (id, task, mode, status, contents, system_prompt, prompt_version, tools_offered)
+       values ('r1', 'Triage CASE-1004', 'full', 'running', '[]', 'You are a test agent.', 'v1', array['get_case'])`,
     );
   });
 

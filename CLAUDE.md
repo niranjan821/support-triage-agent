@@ -2,14 +2,15 @@
 
 AI agent that triages support cases for Ledgerly, a fictional invoicing SaaS. It runs on TypeScript, Gemini tool calling, MCP tools over a SQLite CRM, and RAG over help-center articles in `data/kb/`. Every customer-facing write needs a human's approval. All companies, people and policies are sample data.
 
-- `src/agent/`: the agent loop, MCP client and audit log (`logs/audit.jsonl`)
+- `src/agent/`: system prompt and `runAgent`, the model interface (`model.ts`, Gemini), the tool interface (`tools.ts`, MCP), MCP client and legacy audit log (`logs/audit.jsonl`)
 - `src/mcp/server.ts`: read and write tools exposed over MCP
 - `src/policy.ts`: risk-tier approval rules and guardrails, enforced in code
 - `src/rag/`: embedding index and search
 - `src/crm/`: SQLite repo and seed data
 - `src/db/`: Postgres client for saved run state (Neon if `DATABASE_URL` is set, else PGlite in `data/pglite`, in memory in tests) and the migration runner
 - `db/migrations/`: numbered plain SQL files, applied in order
-- `src/runs/`: saved runs (pausable, resumable): status rules, leases and fenced saves. Design: `docs/design/pausable-runs.md`
+- `src/runs/`: saved runs (pausable, resumable): the agent loop `advanceRun`, status rules, leases and fenced saves. Design: `docs/design/pausable-runs.md`
+- `tests/fakes.ts`: fake model and tools for testing the loop without an API key
 - `evals/`: scenario evals (code checks plus an LLM judge); CI fails below an 85% pass rate
 
 ## Commands

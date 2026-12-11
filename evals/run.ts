@@ -8,6 +8,8 @@ import os from "node:os";
 import path from "node:path";
 import { Type } from "@google/genai";
 import { openDb } from "../src/crm/repo.js";
+import { openDb as openRunDb } from "../src/db/client.js";
+import { migrate } from "../src/db/migrate.js";
 import { seed } from "../src/crm/seed.js";
 import { connectCrm } from "../src/agent/mcp-client.js";
 import { runAgent, type RunResult } from "../src/agent/agent.js";
@@ -95,6 +97,9 @@ ${r.answer}`;
 
 const cases = EVAL_CASES.filter((c) => !only || c.id.includes(only) || c.caseId === only);
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "triage-eval-"));
+// Runs are saved to a throwaway in-memory database, not your local one.
+const runDb = await openRunDb({ engine: "pglite" });
+await migrate(runDb);
 const results: { id: string; behaviour: string; pass: boolean; checks: Check[]; tokens: number; ms: number; runId: string; answer: string; actions: unknown[] }[] = [];
 
 console.log(`Running ${cases.length} eval cases with ${MODEL_CHAIN.join(" → ")}
@@ -109,7 +114,7 @@ for (const ec of cases) {
   try {
     // Auto-approve every write so we can see what the agent WOULD do,
     // against a throwaway copy of the database.
-    r = await runAgent(`Triage support case ${ec.caseId}.`, { crm, approve: async () => true });
+    r = await runAgent(`Triage support case ${ec.caseId}.`, { crm, db: runDb, approve: async () => true });
     checks = [...hardChecks(ec, r, db), await judge(ec, r)];
   } catch (err: any) {
     // An API failure is a failed case, not a crashed suite.
@@ -137,4 +142,5 @@ fs.mkdirSync("evals/results", { recursive: true });
 const out = { models: MODEL_CHAIN, at: new Date().toISOString(), passRate: rate, avgTokens, results };
 fs.writeFileSync("evals/results/latest.json", JSON.stringify(out, null, 2));
 fs.rmSync(tmp, { recursive: true, force: true });
+await runDb.close();
 process.exit(rate >= PASS_THRESHOLD ? 0 : 1);

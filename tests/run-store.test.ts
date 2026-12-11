@@ -13,6 +13,7 @@ import {
   listEvents,
   listRuns,
   pauseOrFinish,
+  renewLease,
   saveCheckpoint,
 } from "../src/runs/store.js";
 import type { NewRun } from "../src/runs/types.js";
@@ -20,7 +21,7 @@ import type { NewRun } from "../src/runs/types.js";
 const NEW_RUN: NewRun = {
   task: "Triage support case CASE-1004.",
   mode: "full",
-  promptVersion: "v1",
+  systemPrompt: "You are a test agent.",
   toolsOffered: ["get_case", "send_reply"],
   contents: [{ role: "user", parts: [{ text: "Triage support case CASE-1004." }] }],
 };
@@ -123,6 +124,16 @@ describe("saving (fenced)", () => {
     const run = (await claimLease(db, (await createRun(db, NEW_RUN)).id, "A"))!;
     await expireLease(run.id);
     expect(await saveCheckpoint(db, run, { step: 1 })).toMatchObject({ step: 1, leaseOwner: "A" });
+  });
+
+  it("a heartbeat renews the lease without bumping the version, and only for the owner", async () => {
+    const run = (await claimLease(db, (await createRun(db, NEW_RUN)).id, "A"))!;
+    expect(await renewLease(db, run)).toBe(true);
+    expect((await getRun(db, run.id))!.version).toBe(run.version); // so A's own next save still passes its fence
+    await saveCheckpoint(db, run, { step: 1 }); // proves it
+    await expireLease(run.id);
+    await claimLease(db, run.id, "B");
+    expect(await renewLease(db, run)).toBe(false); // A's heartbeat now reports the lease lost
   });
 
   it("can't save a run that was never claimed", async () => {

@@ -8,7 +8,7 @@
 //
 // Design: docs/design/pausable-runs.md, "Leases and fencing" and "Who picks up a run".
 import os from "node:os";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { Db, Queryable } from "../db/client.js";
 import { redactPii } from "../policy.js";
 import { assertTransition, FINAL_STATUSES } from "./state.js";
@@ -16,8 +16,15 @@ import type { NewRun, Run, RunChanges, RunEvent, RunStatus } from "./types.js";
 
 export const LEASE_SECONDS = Number(process.env.LEASE_SECONDS ?? 60);
 
-/** Names this process as a lease owner. On Cloud Run the hostname says which instance it was. */
-export const WORKER_ID = `${os.hostname()}-${process.pid}-${randomBytes(3).toString("hex")}`;
+/** Names this process. On Cloud Run the hostname says which instance it was. */
+export const WORKER_ID = `${os.hostname()}-${process.pid}`;
+
+/**
+ * A fresh lease owner for every claim: "<worker>:<random>". Unique per claim, not per
+ * process, so if one process ends up advancing the same run twice (a stale attempt and
+ * a new one), the two attempts still count as different owners.
+ */
+export const newLeaseOwner = () => `${WORKER_ID}:${randomBytes(3).toString("hex")}`;
 
 export class LeaseLostError extends Error {
   constructor(readonly runId: string, readonly owner: string | null) {
@@ -40,6 +47,7 @@ interface RunRow {
   tool_calls: unknown[];
   total_tokens: number;
   suspected_injection: boolean;
+  system_prompt: string;
   prompt_version: string;
   tools_offered: string[];
   answer: string | null;
@@ -62,6 +70,7 @@ const toRun = (r: RunRow): Run => ({
   toolCalls: r.tool_calls,
   totalTokens: r.total_tokens,
   suspectedInjection: r.suspected_injection,
+  systemPrompt: r.system_prompt,
   promptVersion: r.prompt_version,
   toolsOffered: r.tools_offered,
   answer: r.answer,
@@ -86,13 +95,16 @@ const CHANGE_COLUMNS: Record<keyof RunChanges, { column: string; json: boolean }
   error: { column: "error", json: false },
 };
 
-export async function createRun(db: Db, input: NewRun): Promise<Run> {
+export const promptVersion = (systemPrompt: string) => createHash("sha256").update(systemPrompt).digest("hex").slice(0, 12);
+
+export async function createRun(db: Queryable, input: NewRun, events: RunEvent[] = []): Promise<Run> {
   const [row] = await db.query<RunRow>(
-    `insert into runs (id, task, mode, status, contents, prompt_version, tools_offered)
-     values ($1, $2, $3, 'queued', $4::jsonb, $5, $6)
+    `insert into runs (id, task, mode, status, contents, system_prompt, prompt_version, tools_offered)
+     values ($1, $2, $3, 'queued', $4::jsonb, $5, $6, $7)
      returning *`,
-    [newId("run"), input.task, input.mode, JSON.stringify(input.contents), input.promptVersion, input.toolsOffered],
+    [newId("run"), input.task, input.mode, JSON.stringify(input.contents), input.systemPrompt, promptVersion(input.systemPrompt), input.toolsOffered],
   );
+  await appendEvents(db, row.id, events);
   return toRun(row);
 }
 
@@ -115,7 +127,7 @@ export async function listRuns(db: Queryable, opts: { status?: RunStatus; limit?
  * Returns the run (status now 'running', version bumped), or null if someone else has it
  * or the run isn't in a state to be advanced.
  */
-export async function claimLease(db: Db, runId: string, owner = WORKER_ID, seconds = LEASE_SECONDS): Promise<Run | null> {
+export async function claimLease(db: Db, runId: string, owner = newLeaseOwner(), seconds = LEASE_SECONDS): Promise<Run | null> {
   const [row] = await db.query<RunRow>(
     `update runs
      set lease_owner = $2,
@@ -133,8 +145,24 @@ export async function claimLease(db: Db, runId: string, owner = WORKER_ID, secon
 }
 
 /** Save progress after a step and renew the lease. Fenced: throws LeaseLostError if this runner lost the run. */
-export function saveCheckpoint(db: Db, run: Run, changes: RunChanges, events: RunEvent[] = []): Promise<Run> {
-  return fencedSave(db, run, { changes, events, release: false });
+export function saveCheckpoint(db: Db, run: Run, changes: RunChanges, events: RunEvent[] = [], leaseSeconds = LEASE_SECONDS): Promise<Run> {
+  return fencedSave(db, run, { changes, events, release: false, leaseSeconds });
+}
+
+/**
+ * Heartbeat: push the lease out while a long step runs (a slow model call with retries).
+ * Checks the owner only and does NOT bump the version: a heartbeat isn't a save, and
+ * bumping the version would make the runner's own next save fail its fence. The owner
+ * is unique per claim, so if anyone else claimed the run, this returns false.
+ */
+export async function renewLease(db: Queryable, run: Run, seconds = LEASE_SECONDS): Promise<boolean> {
+  const rows = await db.query(
+    `update runs set lease_until = now() + make_interval(secs => $3)
+     where id = $1 and lease_owner = $2
+     returning id`,
+    [run.id, run.leaseOwner, seconds],
+  );
+  return rows.length === 1;
 }
 
 /** Pause for approval or finish the run, and release the lease so any runner can pick it up next. Fenced. */
@@ -151,7 +179,7 @@ export function pauseOrFinish(
 async function fencedSave(
   db: Db,
   run: Run,
-  opts: { changes: RunChanges; events: RunEvent[]; status?: RunStatus; release: boolean },
+  opts: { changes: RunChanges; events: RunEvent[]; status?: RunStatus; release: boolean; leaseSeconds?: number },
 ): Promise<Run> {
   if (!run.leaseOwner) throw new LeaseLostError(run.id, null); // never claimed: nothing to save with
   if (opts.status) assertTransition(run.status, opts.status);
@@ -172,7 +200,7 @@ async function fencedSave(
   if (opts.release) {
     sets.push("lease_owner = null", "lease_until = null");
   } else {
-    params.push(LEASE_SECONDS);
+    params.push(opts.leaseSeconds ?? LEASE_SECONDS);
     sets.push(`lease_until = now() + make_interval(secs => $${params.length})`);
   }
   sets.push("version = version + 1", "updated_at = now()");

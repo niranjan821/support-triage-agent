@@ -125,7 +125,16 @@ The old loop becomes a function that **does as much as it can, saves, and return
    - release the lease and return. The process is now free and can even shut down.
 5. **Finish:** on a final answer or a limit, save the status and answer, and release the lease.
 
-The lease is renewed on every step, so a long run isn't taken over mid-step.
+The lease is renewed on every checkpoint, and by a heartbeat while a step runs, so a long step isn't taken over (see below).
+
+**Turn progress (`pending_turn`).** The model's turn is saved *before* any tool runs. Each call then goes `pending → executing → done`, with a checkpoint after each: `executing` is saved only for writes, just before the write runs. When every call is `done`, all results go to the model as one message and `pending_turn` is cleared. A resume skips calls that are `done`, so:
+
+- a crash right after the model answered resumes the tools **without calling the model again** (no double cost, no different second answer)
+- a crash mid-turn runs only the calls left
+- a read left `executing` is simply run again (reads are harmless)
+- a write left `executing` may or may not have happened. Until idempotency keys exist (build step 5), the run ends `failed` with a clear reason instead of guessing.
+
+**Errors are treated like crashes.** If something fails after all retries (e.g. the model API is down), `advanceRun` throws and leaves the run at its last checkpoint; the lease runs out and the run can be retried. Retry counting and giving up after N attempts come with the sweep (build step 6).
 
 ### Leases and fencing
 
@@ -133,7 +142,8 @@ A lease is a lock with an expiry, stored on the run (`lease_owner`, `lease_until
 
 - **Taking it is one atomic statement.** The `update ... where lease is free` in step 1 checks and takes in one go. Postgres locks the row while it checks the `where`, so when two workers race, the second one re-checks after the first commits, finds the lease taken, and gets 0 rows. A separate `select` then `update` would leave a gap where both see "free".
 - **It expires because workers die.** If a Cloud Run instance is killed mid-step, nobody releases its lease. After `lease_until` passes, the sweep (or the next trigger) can take the run over and continue from the last checkpoint.
-- **It's renewed after every step,** only by its owner: `update runs set lease_until = now() + 60s where id = $id and lease_owner = $me`. Each step must fit inside the lease. Model calls time out at 30s (`MODEL_TIMEOUT_MS`), so 60s is safe.
+- **It's renewed on every checkpoint, and by a heartbeat in between.** One model call can take minutes with retries and fallbacks, longer than the lease. So while a step runs, a timer renews the lease every third of its length (20s for a 60s lease): `update runs set lease_until = now() + 60s where id = $id and lease_owner = $me`. The heartbeat **doesn't bump `version`**: a heartbeat isn't a save, and bumping it would make the runner's own next save fail its fence. If a heartbeat finds the lease gone, it cancels the step through an `AbortController` (the signal reaches the model call and the tool call), and the runner stops without saving.
+- **The owner is unique per claim** (`<host>-<pid>:<random>`), not per process. If one process ends up with two attempts at the same run (a stale one and a new one), they still count as different owners, so the heartbeat's owner check is enough.
 - **It's released on pause or finish,** so the next worker doesn't wait for it to run out.
 - **Times come from the database (`now()`), never from the worker's clock,** so instances with drifting clocks still agree.
 
@@ -193,7 +203,7 @@ The expiry setting is stored in `settings.approval_expiry_seconds` (default `864
 3. **Races.** Two approvers clicking at once: the conditional update in `decide()` lets only one win. Two instances resuming the same run: the lease lets only one advance it.
 4. **Stale approvals.** Before running an approved write, check the case is still open. If it isn't, return an error result to the model instead of writing.
 5. **Restarts.** The MCP connection isn't saved; it reconnects on every `advanceRun`. `sweep()` also picks up runs left `running` with an expired lease (the worker died) and schedules them again.
-6. **Changing code under a paused run.** Each run stores its `prompt_version` and `tools_offered`, so we can tell what it was started with. Runs keep their original system prompt.
+6. **Changing code under a paused run.** Each run stores its exact `system_prompt` (with `prompt_version`, a hash of it) and `tools_offered`, and keeps using them when resumed. If a tool it was offered has disappeared, the run fails safe.
 
 ## CLI (before the web UI exists)
 
@@ -213,14 +223,17 @@ In an interactive terminal, `triage` still asks right away. That's the same `dec
 
 ```
 db/migrations/001_runs.sql
+db/migrations/002_run_system_prompt.sql
 src/db/client.ts          Postgres driver (Neon) or PGlite, chosen by env
 src/runs/types.ts         Run and RunStatus types
 src/runs/state.ts         allowed status changes
 src/runs/store.ts         load/save runs, leases, events
-src/runs/advance.ts       advanceRun: the step loop
+src/runs/advance.ts       advanceRun: the step loop, turn progress, heartbeat
 src/runs/approvals.ts     createApprovalSet, decide, expire, sweep
 src/runs/schedule.ts      scheduleAdvance: direct call now, Cloud Tasks later
-src/agent/agent.ts        prompt, model call and tool execution, used by advance.ts
+src/agent/agent.ts        system prompt, startRun, runAgent (advance until done, for CLI and evals)
+src/agent/model.ts        ModelClient interface + Gemini implementation
+src/agent/tools.ts        ToolExecutor interface + MCP implementation
 ```
 
 ## Tests
@@ -239,7 +252,7 @@ A fake model and fake CRM, so no API key is needed:
 
 1. ✅ Migration, `src/db/client.ts` with PGlite for tests (Neon project created at demo/deploy time)
 2. ✅ `store.ts` (claim, fenced saves, pause/finish, events) and the status rules in `state.ts`, tested against PGlite
-3. Move the loop into `advanceRun` behind a model interface (fake model in tests, Gemini for real); behaviour unchanged, evals still pass
+3. ✅ Loop moved into `advanceRun` behind model and tool interfaces (fakes in tests, Gemini and MCP for real), heartbeat, runs keep their system prompt (migration 002); CLI and evals unchanged
 4. Approval sets, `decide()`, rejection reasons
 5. Idempotency keys in the MCP write tools
 6. Expiry, settings and sweep

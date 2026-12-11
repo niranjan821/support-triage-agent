@@ -19,6 +19,9 @@ export interface Run {
   toolCalls: unknown[];
   totalTokens: number;
   suspectedInjection: boolean;
+  /** The exact system prompt this run started with. */
+  systemPrompt: string;
+  /** Short hash of systemPrompt, for spotting which prompt a run used. */
   promptVersion: string;
   toolsOffered: string[];
   answer: string | null;
@@ -34,7 +37,7 @@ export interface Run {
 export interface NewRun {
   task: string;
   mode: Mode;
-  promptVersion: string;
+  systemPrompt: string;
   toolsOffered: string[];
   contents: unknown[];
 }

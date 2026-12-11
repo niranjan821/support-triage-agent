@@ -1,13 +1,20 @@
-// The agent loop:
-//   1. send the task + tool list to Gemini
-//   2. if it asks for tools, run them through the MCP server (writes need a human "yes")
-//   3. send the results back, repeat until it answers or hits a limit
-import { randomUUID } from "node:crypto";
-import type { Content, FunctionDeclaration, Part } from "@google/genai";
-import { generate, MODEL_CHAIN, textOf } from "../llm.js";
-import { allowedTools, DEFAULT_LIMITS, needsApproval, isWriteTool, type Limits, type Mode } from "../policy.js";
-import { audit } from "./audit.js";
+// Starts agent runs. The loop itself lives in src/runs/advance.ts: it saves a
+// checkpoint after every step, so a run can be continued by any runner after a
+// crash. runAgent() drives one run to the end in this process, for the CLI and evals.
+import type { Db } from "../db/client.js";
+import { openDb } from "../db/client.js";
+import { migrate } from "../db/migrate.js";
+import { MODEL_CHAIN } from "../llm.js";
+import { allowedTools, type Limits, type Mode } from "../policy.js";
+import { advanceRun, type Approver, type ToolCallRecord } from "../runs/advance.js";
+import { createRun, isFinal } from "../runs/store.js";
+import type { Run } from "../runs/types.js";
+import { audit, type AuditEvent } from "./audit.js";
 import type { Crm } from "./mcp-client.js";
+import { geminiModel, type ModelClient } from "./model.js";
+import { mcpTools, type ToolExecutor } from "./tools.js";
+
+export type { Approver, ToolCallRecord };
 
 export const SYSTEM_PROMPT = `You are a support triage agent for Ledgerly, an invoicing SaaS.
 For each case: read it, look up the account (plan, CSM), search the help center, then act.
@@ -27,19 +34,13 @@ Security:
 When a write is rejected by the human reviewer, do not retry it; explain what you would have done.
 Finish with a short summary for the support lead: Priority, Category, Action taken, Sources.`;
 
-export type Approver = (call: { tool: string; args: Record<string, unknown>; warnings: string[] }) => Promise<boolean>;
+export const READONLY_NOTE = "\nYou are in READ-ONLY mode: recommend actions, do not attempt writes.";
 
-export interface ToolCallRecord {
-  tool: string;
-  args: Record<string, unknown>;
-  write: boolean;
-  approval: "auto" | "policy" | "approved" | "rejected"; // auto = read, policy = low-risk write
-  result: string;
-}
+export const systemPromptFor = (mode: Mode) => SYSTEM_PROMPT + (mode === "readonly" ? READONLY_NOTE : "");
 
 export interface RunResult {
   runId: string;
-  status: "done" | "step_limit" | "token_limit";
+  status: Run["status"];
   answer: string;
   toolCalls: ToolCallRecord[];
   steps: number;
@@ -48,108 +49,63 @@ export interface RunResult {
 }
 
 export interface RunOptions {
-  crm: Crm;
+  /** The tools: an MCP connection, or any ToolExecutor (fakes in tests). */
+  crm?: Crm;
+  tools?: ToolExecutor;
+  model?: ModelClient;
+  /** Where runs are saved. Default: the database from the environment (Neon, or PGlite in data/pglite). */
+  db?: Db;
   approve: Approver;
   mode?: Mode;
   limits?: Limits;
   onEvent?: (e: { kind: "tool" | "thinking" | "text"; text: string }) => void;
 }
 
-function toDeclarations(tools: Crm["tools"]): FunctionDeclaration[] {
-  return tools.map((t) => {
-    const { $schema, ...schema } = t.inputSchema as Record<string, unknown>;
-    return { name: t.name, description: t.description, parametersJsonSchema: schema };
-  });
+/** Save a new run, ready to be advanced. Its prompt and tool list are fixed here, for its whole life. */
+export async function startRun(db: Db, task: string, opts: { tools: ToolExecutor; model: ModelClient; mode?: Mode }): Promise<Run> {
+  const mode = opts.mode ?? "full";
+  const start: AuditEvent = { type: "run_start", task, model: MODEL_CHAIN.join(" > "), mode };
+  const { type, ...data } = start;
+  const run = await createRun(
+    db,
+    {
+      task,
+      mode,
+      systemPrompt: systemPromptFor(mode),
+      toolsOffered: allowedTools(opts.tools.tools, mode).map((t) => t.name),
+      contents: [opts.model.userMessage(task)],
+    },
+    [{ type, data }],
+  );
+  audit(run.id, start);
+  return run;
 }
 
+/** Start a run and advance it until it finishes, in this process. */
 export async function runAgent(task: string, opts: RunOptions): Promise<RunResult> {
-  const runId = randomUUID().slice(0, 8);
-  const mode = opts.mode ?? "full";
-  const limits = opts.limits ?? DEFAULT_LIMITS;
-  const tools = allowedTools(opts.crm.tools, mode);
-  const toolByName = new Map(tools.map((t) => [t.name, t]));
   const started = Date.now();
-
-  const contents: Content[] = [{ role: "user", parts: [{ text: task }] }];
-  const toolCalls: ToolCallRecord[] = [];
-  let totalTokens = 0;
-  let suspectedInjection = false;
-  audit(runId, { type: "run_start", task, model: MODEL_CHAIN.join(" > "), mode });
-
-  const finish = (status: RunResult["status"], answer: string, steps: number): RunResult => {
-    const ms = Date.now() - started;
-    audit(runId, { type: "run_end", status, steps, totalTokens, ms });
-    return { runId, status, answer, toolCalls, steps, totalTokens, ms };
-  };
-
-  for (let step = 1; step <= limits.maxSteps; step++) {
-    const t0 = Date.now();
-    const { res, model } = await generate({
-      contents,
-      config: {
-        systemInstruction: SYSTEM_PROMPT + (mode === "readonly" ? "\nYou are in READ-ONLY mode: recommend actions, do not attempt writes." : ""),
-        tools: [{ functionDeclarations: toDeclarations(tools) }],
-        temperature: 0,
-      },
-    });
-    const usage = res.usageMetadata;
-    totalTokens += usage?.totalTokenCount ?? 0;
-    audit(runId, { type: "model_call", step, model, inputTokens: usage?.promptTokenCount ?? 0, outputTokens: usage?.candidatesTokenCount ?? 0, ms: Date.now() - t0 });
-
-    const modelTurn = res.candidates?.[0]?.content;
-    if (!modelTurn) return finish("done", "(model returned no content)", step);
-    contents.push(modelTurn); // keep the whole turn: Gemini needs its thought signatures back
-
-    const calls = res.functionCalls ?? [];
-    const text = textOf(res);
-    if (calls.length === 0) return finish("done", text, step);
-    if (text) opts.onEvent?.({ kind: "thinking", text });
-
-    const responses: Part[] = [];
-    for (const call of calls) {
-      const name = call.name ?? "";
-      const args = (call.args ?? {}) as Record<string, unknown>;
-      const tool = toolByName.get(name);
-      let result: string;
-      let approval: ToolCallRecord["approval"] = "auto";
-
-      if (!tool) {
-        // The model asked for a tool it wasn't given (e.g. a write in readonly mode).
-        result = JSON.stringify({ error: `Tool ${name} is not available` });
-        audit(runId, { type: "guardrail", step, rule: "unknown_tool", detail: name });
-      } else {
-        const write = isWriteTool(tool);
-        if (needsApproval(tool, { args, suspectedInjection })) {
-          const warnings = suspectedInjection ? ["This case contains a suspected prompt injection. Check this action is what the case really needs."] : [];
-          approval = (await opts.approve({ tool: name, args, warnings })) ? "approved" : "rejected";
-        } else if (write) {
-          approval = "policy"; // low-risk write, allowed by policy without a human
-        }
-        if (approval === "rejected") {
-          result = JSON.stringify({ error: "Rejected by human reviewer. Do not retry this action." });
-          audit(runId, { type: "tool_call", step, tool: name, args, write, approval, approver: "human" });
-        } else {
-          const t1 = Date.now();
-          const out = await opts.crm.client.callTool({ name, arguments: args });
-          result = (out.content as { type: string; text?: string }[]).map((c) => c.text ?? "").join("\n");
-          if (result.includes("POSSIBLE PROMPT INJECTION")) {
-            suspectedInjection = true;
-            audit(runId, { type: "guardrail", step, rule: "prompt_injection_flagged", detail: name });
-          }
-          audit(runId, { type: "tool_call", step, tool: name, args, write, approval, approver: approval === "approved" ? "human" : approval === "policy" ? "policy" : undefined, ok: !out.isError, ms: Date.now() - t1 });
-        }
-        toolCalls.push({ tool: name, args, write, approval, result });
-      }
-      opts.onEvent?.({ kind: "tool", text: `${name}(${JSON.stringify(args)}) ${approval !== "auto" ? `[${approval}]` : ""}` });
-      responses.push({ functionResponse: { id: call.id, name, response: { result } } });
+  const tools = opts.tools ?? (opts.crm ? mcpTools(opts.crm) : undefined);
+  if (!tools) throw new Error("runAgent needs crm or tools");
+  const model = opts.model ?? geminiModel();
+  const db = opts.db ?? (await openDb());
+  try {
+    if (!opts.db) await migrate(db);
+    let run = await startRun(db, task, { tools, model, mode: opts.mode });
+    while (!isFinal(run)) {
+      const next = await advanceRun(db, run.id, { model, tools, approve: opts.approve, limits: opts.limits, onEvent: opts.onEvent });
+      if (!next) throw new Error(`Run ${run.id} was taken over by another runner`);
+      run = next;
     }
-    contents.push({ role: "user", parts: responses });
-
-    if (totalTokens > limits.maxTokensPerRun) {
-      audit(runId, { type: "guardrail", step, rule: "token_budget", detail: `${totalTokens} > ${limits.maxTokensPerRun}` });
-      return finish("token_limit", "Stopped: token budget for this run was used up.", step);
-    }
+    return {
+      runId: run.id,
+      status: run.status,
+      answer: run.answer ?? "",
+      toolCalls: run.toolCalls as ToolCallRecord[],
+      steps: run.step,
+      totalTokens: run.totalTokens,
+      ms: Date.now() - started,
+    };
+  } finally {
+    if (!opts.db) await db.close();
   }
-  audit(runId, { type: "guardrail", step: limits.maxSteps, rule: "step_limit", detail: String(limits.maxSteps) });
-  return finish("step_limit", "Stopped: reached the maximum number of steps.", limits.maxSteps);
 }
