@@ -3,7 +3,7 @@
 AI agent that triages support cases for Ledgerly, a fictional invoicing SaaS. It runs on TypeScript, Gemini tool calling, MCP tools over a SQLite CRM, and RAG over help-center articles in `data/kb/`. Every customer-facing write needs a human's approval. All companies, people and policies are sample data.
 
 - `src/agent/`: system prompt and `runAgent`, the model interface (`model.ts`, Gemini), the tool interface (`tools.ts`, MCP), MCP client and legacy audit log (`logs/audit.jsonl`)
-- `src/mcp/server.ts`: read and write tools exposed over MCP
+- `src/mcp/server.ts`: read and write tools exposed over MCP; writes dedupe by idempotency key (`_meta` names in `src/mcp/meta.ts`)
 - `src/policy.ts`: risk-tier approval rules and guardrails, enforced in code
 - `src/rag/`: embedding index and search
 - `src/crm/`: SQLite repo and seed data

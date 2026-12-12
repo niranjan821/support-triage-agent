@@ -132,7 +132,7 @@ The lease is renewed on every checkpoint, and by a heartbeat while a step runs, 
 - a crash right after the model answered resumes the tools **without calling the model again** (no double cost, no different second answer)
 - a crash mid-turn runs only the calls left
 - a read left `executing` is simply run again (reads are harmless)
-- a write left `executing` may or may not have happened. Until idempotency keys exist (build step 5), the run ends `failed` with a clear reason instead of guessing.
+- a write left `executing` may or may not have happened. If the tool dedupes by idempotency key, it's simply run again with the same key (see "The hard parts"). If it doesn't, the run ends `failed` with a clear reason instead of guessing.
 
 **Errors are treated like crashes.** If something fails after all retries (e.g. the model API is down), `advanceRun` throws and leaves the run at its last checkpoint; the lease runs out and the run can be retried. Retry counting and giving up after N attempts come with the sweep (build step 6).
 
@@ -206,7 +206,14 @@ The expiry setting is stored in `settings.approval_expiry_seconds` (default `864
 ## The hard parts
 
 1. **Several tool calls in one turn.** Gemini expects all of a turn's results back in one message. We run the auto calls right away and save their results in `pending_turn`, then pause on the calls that need approval as a single set.
-2. **Never running a write twice.** If the process crashes after `send_reply` ran but before the checkpoint saved, a resume would send the email again. Each write gets an **idempotency key** `runId:step:callIndex`, passed in the MCP request's `_meta` (the model never sees or controls it). The call is marked `executing` in `pending_turn` before it runs. The MCP server records keys in a `processed_actions` table in the same transaction as the write, and returns the stored result for a key it has already seen.
+2. **Never running a write twice.** If the process crashes after `send_reply` ran but before the checkpoint saved, a resume would send the email again. Idempotency keys make the retry safe:
+   - Each write call gets the key `runId:step:callIndex`: the same for every attempt at that call, different for every other call.
+   - It travels in the MCP request's `_meta` (`ledgerly/idempotencyKey`), not in the arguments: the model never sees or controls it, and the arguments stay exactly what the approver saw.
+   - The CRM server checks the key, does the write and saves the key with its result in the `idempotency_keys` table, **all in one SQLite transaction** (`BEGIN IMMEDIATE`, so two servers can't both see a new key). A crash leaves all of it or none, so "no saved key" really means "not written".
+   - Same key, same call: no write, the saved result comes back marked `replayed: true`. Same key, different arguments (hashed over canonical JSON, since jsonb doesn't keep key order): refused, because that's a bug, not a retry.
+   - **Tools opt in.** A write tool lists `_meta: { "ledgerly/idempotent": true }`. Only then does the agent retry a write left `executing`; for any other tool it still stops safely. The agent can connect to other MCP servers, and a tool that ignored the key would write twice.
+   - Keys are kept for now; the sweep (step 6) can delete old ones (e.g. after 7 days, longer than any approval can wait).
+   - **Real email is outside the transaction.** Our `send_reply` only writes to the CRM. A real one would use an **outbox**: the transaction saves an "email to send" row, and a separate sender delivers it using the email provider's own idempotency key.
 3. **Races.** Two approvers clicking at once: the conditional update in `decide()` lets only one win. Two instances resuming the same run: the lease lets only one advance it.
 4. **Stale approvals.** Before running an approved write, check the case is still open. If it isn't, return an error result to the model instead of writing.
 5. **Restarts.** The MCP connection isn't saved; it reconnects on every `advanceRun`. `sweep()` also picks up runs left `running` with an expired lease (the worker died) and schedules them again.
@@ -248,7 +255,7 @@ src/agent/tools.ts        ToolExecutor interface + MCP implementation
 A fake model and fake CRM, so no API key is needed:
 
 - pause, then resume with a **new store instance** (proves state really persisted)
-- crash after a write and before the checkpoint: the write happens once
+- crash after a write and before the checkpoint: the retry uses the same key and the write happens once (agent tests with a deduping fake; CRM tests for the transaction; a real MCP client/server round trip for `_meta`)
 - two `decide()` calls racing on the same approval: one wins
 - two `advanceRun()` calls racing on the same run: one advances
 - approval expires: `decide()` refuses it (done); the sweep marks it expired, the model gets the expiry message and the run continues (step 6)
@@ -261,7 +268,7 @@ A fake model and fake CRM, so no API key is needed:
 2. ✅ `store.ts` (claim, fenced saves, pause/finish, events) and the status rules in `state.ts`, tested against PGlite
 3. ✅ Loop moved into `advanceRun` behind model and tool interfaces (fakes in tests, Gemini and MCP for real), heartbeat, runs keep their system prompt (migration 002); CLI and evals unchanged
 4. ✅ Approval sets, `decide()`, rejection reasons; a real pause (`awaiting_approval`, lease released) and resume; the CLI and evals answer approvals through `decide()`
-5. Idempotency keys in the MCP write tools
+5. ✅ Idempotency keys in the MCP write tools; interrupted writes are retried with the same key (tools that opt in)
 6. Expiry, settings and sweep
 7. CLI commands and the demo
 8. Pause/resume eval

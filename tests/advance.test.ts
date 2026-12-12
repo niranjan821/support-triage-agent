@@ -9,7 +9,8 @@ vi.hoisted(async () => {
 import { openDb, type Db } from "../src/db/client.js";
 import { migrate } from "../src/db/migrate.js";
 import { driveRun, READONLY_NOTE, runAgent, startRun, SYSTEM_PROMPT, type Approver } from "../src/agent/agent.js";
-import { advanceRun, type AdvanceDeps, type PendingTurn, type ToolCallRecord } from "../src/runs/advance.js";
+import { advanceRun, idempotencyKey, type AdvanceDeps, type PendingTurn, type ToolCallRecord } from "../src/runs/advance.js";
+import { IDEMPOTENT_TOOL } from "../src/mcp/meta.js";
 import { decide, listApprovals } from "../src/runs/approvals.js";
 import { claimLease, getRun, listEvents, promptVersion } from "../src/runs/store.js";
 import type { Mode } from "../src/policy.js";
@@ -222,7 +223,7 @@ describe("recovering from a crash", () => {
     expect(second.log.map((c) => c.name)).toEqual(["search_knowledge_base", "update_case", "send_reply"]); // get_case not repeated
   });
 
-  it("crash during a write: stops safely instead of guessing, and doesn't write again", async () => {
+  it("crash during a write on a tool that can't dedupe: stops safely instead of guessing, and doesn't write again", async () => {
     const model = fakeModel([{ calls: [{ name: "send_reply", args: { body: "hi" } }] }, { text: "done" }]);
     const run = await start(model, fakeTools());
     await expect(drive(run.id, model, fakeTools({ send_reply: crashOnce() }))).rejects.toThrow("simulated crash"); // approved, then crashed mid-send
@@ -234,6 +235,78 @@ describe("recovering from a crash", () => {
     expect(ended).toMatchObject({ status: "failed" });
     expect(ended!.error).toMatch(/send_reply.*not retried/);
     expect(second.log).toEqual([]); // the email was NOT sent a second time
+  });
+});
+
+describe("idempotency keys", () => {
+  /** Write tools that dedupe by key, like the real MCP server's. */
+  const IDEMPOTENT_SPECS = FAKE_TOOL_SPECS.map((t) => (t.annotations?.readOnlyHint ? t : { ...t, _meta: { [IDEMPOTENT_TOOL]: true } }));
+
+  /** A fake mail server that dedupes by key. `crashAfterSend` makes the first attempt crash AFTER the email went out. */
+  function mailServer({ crashAfterSend = false } = {}) {
+    const byKey = new Map<string, string>();
+    const sent: string[] = [];
+    let crashed = !crashAfterSend;
+    const send_reply = (args: Record<string, unknown>, _s?: AbortSignal, opts?: { idempotencyKey?: string }) => {
+      const key = opts!.idempotencyKey!;
+      if (byKey.has(key)) return JSON.stringify({ ...JSON.parse(byKey.get(key)!), replayed: true });
+      sent.push(String(args.body));
+      byKey.set(key, JSON.stringify({ sent: true }));
+      if (!crashed) {
+        crashed = true;
+        throw new Error("simulated crash"); // the email went out, then the runner died before saving
+      }
+      return byKey.get(key)!;
+    };
+    return { sent, send_reply };
+  }
+
+  it("every write carries the key runId:step:callIndex; reads carry none", async () => {
+    const model = fakeModel(TRIAGE);
+    const tools = fakeTools({}, IDEMPOTENT_SPECS);
+    const run = await start(model, tools);
+    await drive(run.id, model, tools);
+    expect(tools.log.map((c) => [c.name, c.idempotencyKey])).toEqual([
+      ["get_case", undefined],
+      ["search_knowledge_base", undefined],
+      ["update_case", idempotencyKey(run.id, 2, 0)],
+      ["send_reply", idempotencyKey(run.id, 2, 1)],
+    ]);
+  });
+
+  it("crash right after a write went out: the resume retries with the same key, and the email is sent exactly once", async () => {
+    const model = fakeModel([{ calls: [{ name: "send_reply", args: { body: "hi" } }] }, { text: "Replied." }]);
+    const mail = mailServer({ crashAfterSend: true });
+    const tools = fakeTools({ send_reply: mail.send_reply }, IDEMPOTENT_SPECS);
+    const run = await start(model, tools);
+    await expect(drive(run.id, model, tools)).rejects.toThrow("simulated crash");
+    expect(mail.sent).toEqual(["hi"]); // it really went out before the crash
+    expect((await pendingTurnOf(run.id)).calls[0].state).toBe("executing");
+
+    await expireLease(run.id);
+    const done = await advanceRun(db, run.id, deps(model, tools)); // another runner picks it up
+    expect(done).toMatchObject({ status: "done", answer: "Replied." });
+    expect(mail.sent).toEqual(["hi"]); // exactly once
+    expect(tools.log.filter((c) => c.name === "send_reply").map((c) => c.idempotencyKey)).toEqual([
+      idempotencyKey(run.id, 1, 0),
+      idempotencyKey(run.id, 1, 0), // the retry used the same key
+    ]);
+    expect((done!.toolCalls as ToolCallRecord[])[0]).toMatchObject({ tool: "send_reply", approval: "approved" });
+    expect(JSON.stringify(model.seen[1])).toContain("replayed");
+    expect((await listEvents(db, run.id)).some((e) => e.type === "guardrail" && e.data.rule === "write_retried_with_key")).toBe(true);
+  });
+
+  it("crash before the write went out: the retry sends it (once)", async () => {
+    const model = fakeModel([{ calls: [{ name: "send_reply", args: { body: "hi" } }] }, { text: "Replied." }]);
+    const mail = mailServer();
+    const tools = fakeTools({ send_reply: crashOnce(mail.send_reply) }, IDEMPOTENT_SPECS);
+    const run = await start(model, tools);
+    await expect(drive(run.id, model, tools)).rejects.toThrow("simulated crash");
+    expect(mail.sent).toEqual([]);
+
+    await expireLease(run.id);
+    expect(await advanceRun(db, run.id, deps(model, tools))).toMatchObject({ status: "done" });
+    expect(mail.sent).toEqual(["hi"]);
   });
 });
 

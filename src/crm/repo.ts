@@ -3,6 +3,7 @@
 // it only sees the MCP tools in src/mcp/server.ts, so swapping the backend
 // does not change the agent.
 import { DatabaseSync } from "node:sqlite";
+import { createHash } from "node:crypto";
 import path from "node:path";
 
 export const DEFAULT_DB_PATH = path.resolve("data/crm.db");
@@ -33,6 +34,11 @@ CREATE TABLE IF NOT EXISTS cases (
 CREATE TABLE IF NOT EXISTS case_notes (
   id INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT NOT NULL REFERENCES cases(id),
   kind TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL
+);
+-- One row per write done with an idempotency key: a repeat of the key returns this result.
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+  key TEXT PRIMARY KEY, tool TEXT NOT NULL, args_hash TEXT NOT NULL,
+  result TEXT NOT NULL, created_at TEXT NOT NULL
 );
 `;
 
@@ -113,4 +119,60 @@ export function escalateCase(db: Db, caseId: string, team: string, reason: strin
   addNote(db, caseId, `escalated_to_${team}`, reason);
   db.prepare(`UPDATE cases SET status = 'escalated' WHERE id = ?`).run(caseId);
   return { escalated: true, case_id: caseId, team };
+}
+
+export class IdempotencyConflictError extends Error {
+  constructor(readonly key: string) {
+    super(`Idempotency key ${key} was already used for a different call. Not done.`);
+    this.name = "IdempotencyConflictError";
+  }
+}
+
+/** JSON with object keys sorted at every level, so the same args always hash the same
+ *  (Postgres jsonb, which stores the paused turn, doesn't keep key order). */
+export function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>).filter(([, v]) => v !== undefined);
+    return `{${entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+/**
+ * Do a write at most once per key.
+ * The key check, the write and saving the key happen in ONE transaction, so a crash
+ * leaves either all of them or none. That's what makes a retry safe: no saved key
+ * means the write really didn't happen.
+ *   - new key: do the write, save the key and its result
+ *   - same key, same tool and args: don't write again, return the saved result (replayed)
+ *   - same key, different call: refuse (a bug, not a retry)
+ * If the write throws, nothing is saved, so a retry tries it again.
+ */
+export function idempotent<T>(db: Db, key: string, tool: string, args: unknown, write: () => T): { result: T; replayed: boolean } {
+  const argsHash = createHash("sha256").update(canonicalJson(args)).digest("hex");
+  db.exec("BEGIN IMMEDIATE"); // take the write lock now, so two servers can't both see "new key"
+  try {
+    const saved = db.prepare(`SELECT tool, args_hash, result FROM idempotency_keys WHERE key = ?`).get(key) as
+      | { tool: string; args_hash: string; result: string }
+      | undefined;
+    if (saved) {
+      if (saved.tool !== tool || saved.args_hash !== argsHash) throw new IdempotencyConflictError(key);
+      db.exec("COMMIT");
+      return { result: JSON.parse(saved.result) as T, replayed: true };
+    }
+    const result = write();
+    db.prepare(`INSERT INTO idempotency_keys (key, tool, args_hash, result, created_at) VALUES (?, ?, ?, ?, ?)`).run(
+      key,
+      tool,
+      argsHash,
+      JSON.stringify(result),
+      now(),
+    );
+    db.exec("COMMIT");
+    return { result, replayed: false };
+  } catch (e) {
+    db.exec("ROLLBACK");
+    throw e;
+  }
 }

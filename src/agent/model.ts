@@ -10,6 +10,8 @@ export interface ToolSpec {
   description?: string;
   inputSchema: Record<string, unknown>;
   annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean };
+  /** Extra facts from the tool's listing, e.g. whether it dedupes by idempotency key (src/mcp/meta.ts). */
+  _meta?: Record<string, unknown>;
 }
 
 export interface ModelCall {

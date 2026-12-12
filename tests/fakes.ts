@@ -1,6 +1,6 @@
 // Fake model and tools, so the agent loop can be tested without an API key or MCP.
 import type { ModelClient, ToolSpec } from "../src/agent/model.js";
-import type { ToolExecutor } from "../src/agent/tools.js";
+import type { CallOptions, ToolExecutor } from "../src/agent/tools.js";
 
 export interface ScriptedTurn {
   text?: string;
@@ -45,18 +45,18 @@ export const FAKE_TOOL_SPECS: ToolSpec[] = [
   { name: "escalate_case", inputSchema: { type: "object" }, annotations: WRITE },
 ];
 
-type Handler = (args: Record<string, unknown>, signal?: AbortSignal) => string | Promise<string>;
+type Handler = (args: Record<string, unknown>, signal?: AbortSignal, opts?: CallOptions) => string | Promise<string>;
 
 /** Fake tools that log every call. A handler can return a result, wait, or throw (a simulated crash). */
 export function fakeTools(handlers: Partial<Record<string, Handler>> = {}, specs = FAKE_TOOL_SPECS) {
-  const log: { name: string; args: Record<string, unknown> }[] = [];
+  const log: { name: string; args: Record<string, unknown>; idempotencyKey?: string }[] = [];
   const tools = {
     tools: specs,
     log,
-    async call(name: string, args: Record<string, unknown>, signal?: AbortSignal) {
-      log.push({ name, args });
+    async call(name: string, args: Record<string, unknown>, opts: CallOptions = {}) {
+      log.push({ name, args, ...(opts.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : {}) });
       const handler = handlers[name];
-      return { text: handler ? await handler(args, signal) : `${name} ok`, isError: false };
+      return { text: handler ? await handler(args, opts.signal, opts) : `${name} ok`, isError: false };
     },
   } satisfies ToolExecutor & Record<string, unknown>;
   return tools;
@@ -65,12 +65,12 @@ export function fakeTools(handlers: Partial<Record<string, Handler>> = {}, specs
 /** A handler that throws the first time it's called, like a process dying mid-call. */
 export function crashOnce(then: Handler = () => "ok"): Handler {
   let crashed = false;
-  return (args, signal) => {
+  return (args, signal, opts) => {
     if (!crashed) {
       crashed = true;
       throw new Error("simulated crash");
     }
-    return then(args, signal);
+    return then(args, signal, opts);
   };
 }
 

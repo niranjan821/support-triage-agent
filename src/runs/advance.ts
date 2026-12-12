@@ -16,7 +16,7 @@
 import type { Db } from "../db/client.js";
 import { audit, type AuditEvent } from "../agent/audit.js";
 import type { ModelClient, ToolSpec } from "../agent/model.js";
-import type { ToolExecutor } from "../agent/tools.js";
+import { supportsIdempotency, type ToolExecutor } from "../agent/tools.js";
 import { DEFAULT_LIMITS, isWriteTool, needsApproval, type Limits } from "../policy.js";
 import { insertApprovals, listApprovals, type Approval, type NewApproval } from "./approvals.js";
 import { claimLease, isFinal, LEASE_SECONDS, LeaseLostError, newLeaseOwner, pauseOrFinish, renewLease, saveCheckpoint } from "./store.js";
@@ -211,8 +211,16 @@ class Runner {
     for (const call of turn.calls) {
       if (call.state === "done") continue;
       if (call.state === "executing" && call.write) {
-        // Interrupted mid-write: the write may or may not have happened, and we can't tell.
-        // Don't guess and don't retry. (Idempotency keys will make this safe to retry.)
+        // Interrupted mid-write: the write may or may not have happened.
+        const tool = this.toolByName.get(call.name);
+        if (tool && supportsIdempotency(tool)) {
+          // The tool dedupes by key, and the retry sends the same key: if the write
+          // happened, the tool returns the first result instead of writing again.
+          this.emit({ type: "guardrail", step: turn.step, rule: "write_retried_with_key", detail: call.name });
+          await this.execute(turn, call, call.approval as "policy" | "approved");
+          continue;
+        }
+        // The tool can't dedupe, so we can't tell and mustn't guess: don't retry, stop safely.
         this.emit({ type: "guardrail", step: turn.step, rule: "write_interrupted", detail: call.name });
         await this.end("failed", "", {
           error: `Stopped safely: ${call.name} (step ${turn.step}) was interrupted and may or may not have run. It was not retried; check the case by hand.`,
@@ -306,13 +314,17 @@ class Runner {
   private async execute(turn: PendingTurn, call: PendingCall, approval: "auto" | "policy" | "approved") {
     const { name, args } = call;
     const write = approval !== "auto";
-    call.write = write;
+    Object.assign(call, { write, approval });
     if (write) {
       call.state = "executing";
       await this.save({ pendingTurn: turn }); // mark it BEFORE the write, so a crash can't hide that it started
     }
     const t1 = Date.now();
-    const out = await this.deps.tools.call(name, args, this.abort.signal);
+    const out = await this.deps.tools.call(name, args, {
+      signal: this.abort.signal,
+      // The same for every attempt at this call, and different for every other call.
+      idempotencyKey: write ? idempotencyKey(this.run.id, turn.step, call.index) : undefined,
+    });
     this.checkLease();
     let suspectedInjection = this.run.suspectedInjection;
     if (out.text.includes("POSSIBLE PROMPT INJECTION") && !suspectedInjection) {
@@ -332,5 +344,8 @@ class Runner {
     this.deps.onEvent?.({ kind: "tool", text: `${call.name}(${JSON.stringify(call.args)}) ${approval !== "auto" ? `[${approval}]` : ""}` });
   }
 }
+
+/** runId:step:callIndex. A retry of the same call gets the same key; no other call can. */
+export const idempotencyKey = (runId: string, step: number, callIndex: number) => `${runId}:${step}:${callIndex}`;
 
 const toRunEvent = ({ type, ...data }: AuditEvent) => ({ type, data });
