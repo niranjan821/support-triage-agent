@@ -1,20 +1,32 @@
 // Starts agent runs. The loop itself lives in src/runs/advance.ts: it saves a
-// checkpoint after every step, so a run can be continued by any runner after a
-// crash. runAgent() drives one run to the end in this process, for the CLI and evals.
+// checkpoint after every step and pauses when a human must decide, so a run can be
+// continued by any runner. runAgent() drives one run in this process, for the CLI and
+// evals: when the run pauses, it asks the approver and records the answers with decide(),
+// the same path the approval panel will use.
 import type { Db } from "../db/client.js";
 import { openDb } from "../db/client.js";
 import { migrate } from "../db/migrate.js";
 import { MODEL_CHAIN } from "../llm.js";
 import { allowedTools, type Limits, type Mode } from "../policy.js";
-import { advanceRun, type Approver, type ToolCallRecord } from "../runs/advance.js";
-import { createRun, isFinal } from "../runs/store.js";
+import { advanceRun, type AdvanceDeps, type ToolCallRecord } from "../runs/advance.js";
+import { decide, listApprovals } from "../runs/approvals.js";
+import { createRun, getRun, isFinal } from "../runs/store.js";
 import type { Run } from "../runs/types.js";
 import { audit, type AuditEvent } from "./audit.js";
 import type { Crm } from "./mcp-client.js";
 import { geminiModel, type ModelClient } from "./model.js";
 import { mcpTools, type ToolExecutor } from "./tools.js";
 
-export type { Approver, ToolCallRecord };
+export type { ToolCallRecord };
+
+/** Asks a person about one waiting tool call. true = approve. Optional reason, sent to the model on reject. */
+export type Approver = (call: {
+  approvalId: string;
+  tool: string;
+  args: Record<string, unknown>;
+  warnings: string[];
+  expiresAt: Date;
+}) => Promise<boolean | { approve: boolean; reason?: string }>;
 
 export const SYSTEM_PROMPT = `You are a support triage agent for Ledgerly, an invoicing SaaS.
 For each case: read it, look up the account (plan, CSM), search the help center, then act.
@@ -40,6 +52,7 @@ export const systemPromptFor = (mode: Mode) => SYSTEM_PROMPT + (mode === "readon
 
 export interface RunResult {
   runId: string;
+  /** awaiting_approval when there was no approver to ask: decide() later, then advance it again. */
   status: Run["status"];
   answer: string;
   toolCalls: ToolCallRecord[];
@@ -55,7 +68,8 @@ export interface RunOptions {
   model?: ModelClient;
   /** Where runs are saved. Default: the database from the environment (Neon, or PGlite in data/pglite). */
   db?: Db;
-  approve: Approver;
+  /** Asked when the run pauses. Without one, runAgent returns as soon as the run pauses. */
+  approve?: Approver;
   mode?: Mode;
   limits?: Limits;
   onEvent?: (e: { kind: "tool" | "thinking" | "text"; text: string }) => void;
@@ -81,7 +95,7 @@ export async function startRun(db: Db, task: string, opts: { tools: ToolExecutor
   return run;
 }
 
-/** Start a run and advance it until it finishes, in this process. */
+/** Start a run and drive it until it finishes (or pauses with nobody to ask), in this process. */
 export async function runAgent(task: string, opts: RunOptions): Promise<RunResult> {
   const started = Date.now();
   const tools = opts.tools ?? (opts.crm ? mcpTools(opts.crm) : undefined);
@@ -90,12 +104,8 @@ export async function runAgent(task: string, opts: RunOptions): Promise<RunResul
   const db = opts.db ?? (await openDb());
   try {
     if (!opts.db) await migrate(db);
-    let run = await startRun(db, task, { tools, model, mode: opts.mode });
-    while (!isFinal(run)) {
-      const next = await advanceRun(db, run.id, { model, tools, approve: opts.approve, limits: opts.limits, onEvent: opts.onEvent });
-      if (!next) throw new Error(`Run ${run.id} was taken over by another runner`);
-      run = next;
-    }
+    const created = await startRun(db, task, { tools, model, mode: opts.mode });
+    const run = await driveRun(db, created.id, { model, tools, limits: opts.limits, onEvent: opts.onEvent }, opts.approve);
     return {
       runId: run.id,
       status: run.status,
@@ -108,4 +118,30 @@ export async function runAgent(task: string, opts: RunOptions): Promise<RunResul
   } finally {
     if (!opts.db) await db.close();
   }
+}
+
+/**
+ * Advance a run until it finishes. Each time it pauses, ask the approver about every waiting
+ * call and record the answers with decide(); the last decision resumes the run.
+ * Returns early, still awaiting_approval, if there is no approver or a decision didn't resume it.
+ */
+export async function driveRun(db: Db, runId: string, deps: AdvanceDeps, approve?: Approver): Promise<Run> {
+  let run = (await getRun(db, runId))!;
+  while (!isFinal(run)) {
+    if (run.status === "awaiting_approval") {
+      if (!approve) return run;
+      for (const a of await listApprovals(db, { runId, status: "pending" })) {
+        const answer = await approve({ approvalId: a.id, tool: a.tool, args: a.args, warnings: a.warnings, expiresAt: a.expiresAt });
+        const { approve: yes, reason } = typeof answer === "boolean" ? { approve: answer, reason: undefined } : answer;
+        await decide(db, a.id, yes ? "approved" : "rejected", { by: "cli", reason });
+      }
+      run = (await getRun(db, runId))!;
+      if (run.status === "awaiting_approval") return run; // e.g. an approval expired before the answer
+      continue;
+    }
+    const next = await advanceRun(db, runId, deps);
+    if (!next) throw new Error(`Run ${runId} was taken over by another runner`);
+    run = next;
+  }
+  return run;
 }

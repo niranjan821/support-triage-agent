@@ -8,8 +8,9 @@ vi.hoisted(async () => {
 
 import { openDb, type Db } from "../src/db/client.js";
 import { migrate } from "../src/db/migrate.js";
-import { READONLY_NOTE, runAgent, startRun, SYSTEM_PROMPT } from "../src/agent/agent.js";
-import { advanceRun, type AdvanceDeps, type ToolCallRecord } from "../src/runs/advance.js";
+import { driveRun, READONLY_NOTE, runAgent, startRun, SYSTEM_PROMPT, type Approver } from "../src/agent/agent.js";
+import { advanceRun, type AdvanceDeps, type PendingTurn, type ToolCallRecord } from "../src/runs/advance.js";
+import { decide, listApprovals } from "../src/runs/approvals.js";
 import { claimLease, getRun, listEvents, promptVersion } from "../src/runs/store.js";
 import type { Mode } from "../src/policy.js";
 import { crashOnce, FAKE_TOOL_SPECS, fakeModel, fakeTools, sleep, type ScriptedTurn } from "./fakes.js";
@@ -23,7 +24,7 @@ afterEach(async () => {
   await db.close();
 });
 
-const yes = async () => true;
+const yes: Approver = async () => true;
 const expireLease = (runId: string) => db.query("update runs set lease_until = now() - interval '1 second' where id = $1", [runId]);
 
 /** A typical triage: two reads, then a low-risk write and a customer reply, then a summary. */
@@ -39,9 +40,12 @@ async function start(model: ReturnType<typeof fakeModel>, tools: ReturnType<type
 const deps = (model: ReturnType<typeof fakeModel>, tools: ReturnType<typeof fakeTools>, extra: Partial<AdvanceDeps> = {}): AdvanceDeps => ({
   model,
   tools,
-  approve: yes,
   ...extra,
 });
+/** Advance until done, answering every pause with `approve` (via decide(), like the CLI). */
+const drive = (runId: string, model: ReturnType<typeof fakeModel>, tools: ReturnType<typeof fakeTools>, approve: Approver = yes, extra: Partial<AdvanceDeps> = {}) =>
+  driveRun(db, runId, deps(model, tools, extra), approve);
+const pendingTurnOf = async (runId: string) => (await getRun(db, runId))!.pendingTurn as PendingTurn;
 
 describe("a run from start to finish", () => {
   it("does the same work as the old loop, and saves it", async () => {
@@ -49,7 +53,7 @@ describe("a run from start to finish", () => {
     const tools = fakeTools();
     const asked: string[] = [];
     const run = await start(model, tools);
-    const done = await advanceRun(db, run.id, deps(model, tools, { approve: async (c) => (asked.push(c.tool), true) }));
+    const done = await drive(run.id, model, tools, async (c) => (asked.push(c.tool), true));
 
     expect(done).toMatchObject({ status: "done", step: 3, totalTokens: 300, pendingTurn: null, leaseOwner: null });
     expect(done!.answer).toContain("[KB-003]");
@@ -66,6 +70,7 @@ describe("a run from start to finish", () => {
     const types = (await listEvents(db, run.id)).map((e) => e.type);
     expect(types.filter((t) => t === "model_call")).toHaveLength(3);
     expect(types.filter((t) => t === "tool_call")).toHaveLength(4);
+    expect(types).toEqual(expect.arrayContaining(["approval_requested", "run_paused", "approval_decided", "run_resumed"]));
     expect(types[0]).toBe("run_start");
     expect(types.at(-1)).toBe("run_end");
   });
@@ -74,12 +79,12 @@ describe("a run from start to finish", () => {
     const model = fakeModel(TRIAGE);
     const tools = fakeTools();
     const run = await start(model, tools);
-    const done = await advanceRun(db, run.id, deps(model, tools, { approve: async () => false }));
+    const done = await drive(run.id, model, tools, async () => false);
 
     expect(tools.log.map((c) => c.name)).not.toContain("send_reply");
     const reply = (done!.toolCalls as ToolCallRecord[]).find((c) => c.tool === "send_reply")!;
     expect(reply.approval).toBe("rejected");
-    expect(JSON.stringify(model.seen[2])).toContain("Rejected by human reviewer");
+    expect(JSON.stringify(model.seen[2])).toContain("Rejected by approver: (no reason given)");
   });
 
   it("runAgent still returns the same result shape (CLI and evals unchanged)", async () => {
@@ -87,6 +92,103 @@ describe("a run from start to finish", () => {
     expect(r).toMatchObject({ status: "done", steps: 3, totalTokens: 300 });
     expect(r.runId).toMatch(/^run_/);
     expect(r.toolCalls).toHaveLength(4);
+  });
+});
+
+describe("pausing for a human", () => {
+  /** Two writes that both need a human, in one model turn. */
+  const TWO_WRITES: ScriptedTurn[] = [
+    { calls: [{ name: "send_reply", args: { body: "We're on it." } }, { name: "escalate_case", args: { team: "Billing" } }] },
+    { text: "Replied; escalation was rejected." },
+  ];
+
+  it("runs what it can, then pauses: lease released, approvals saved, nothing held in memory", async () => {
+    const model = fakeModel(TRIAGE);
+    const tools = fakeTools();
+    const run = await start(model, tools);
+    const paused = await advanceRun(db, run.id, deps(model, tools));
+
+    expect(paused).toMatchObject({ status: "awaiting_approval", step: 2, leaseOwner: null, leaseUntil: null });
+    expect(tools.log.map((c) => c.name)).toEqual(["get_case", "search_knowledge_base", "update_case"]); // low-risk write ran; the reply waits
+    expect((await pendingTurnOf(run.id)).calls.map((c) => [c.name, c.state])).toEqual([
+      ["update_case", "done"],
+      ["send_reply", "awaiting"],
+    ]);
+    const [approval, ...more] = await listApprovals(db, { runId: run.id });
+    expect(more).toEqual([]);
+    expect(approval).toMatchObject({ status: "pending", step: 2, callIndex: 1, tool: "send_reply", args: { case_id: "CASE-1004", body: "Try reconnecting." } });
+    expect(approval.expiresAt.getTime() - approval.createdAt.getTime()).toBe(86400_000); // default 24h
+    expect(await claimLease(db, run.id, "B")).toBeNull(); // nobody can advance it before the decision
+
+    // Resume with a brand-new model and tools: everything needed came from the database.
+    expect(await decide(db, approval.id, "approved", { by: "alice" })).toMatchObject({ ok: true, runResumed: true });
+    const model2 = fakeModel([TRIAGE[2]]);
+    const tools2 = fakeTools();
+    const done = await advanceRun(db, run.id, deps(model2, tools2));
+    expect(done).toMatchObject({ status: "done", step: 3 });
+    expect(tools2.log.map((c) => c.name)).toEqual(["send_reply"]); // only the approved call; update_case not repeated
+    expect(model2.calls).toBe(1);
+    expect(JSON.stringify(model2.seen[0].at(-1))).toContain("send_reply ok"); // both results of the turn, sent together
+  });
+
+  it("one approval set per turn: the run resumes only after the last decision, and each answer reaches the model", async () => {
+    const model = fakeModel(TWO_WRITES);
+    const tools = fakeTools();
+    const run = await start(model, tools);
+    await advanceRun(db, run.id, deps(model, tools));
+    const [reply, escalate] = await listApprovals(db, { runId: run.id });
+    expect(reply.expiresAt).toEqual(escalate.expiresAt); // one set, one deadline
+
+    expect(await decide(db, reply.id, "approved", { by: "alice" })).toMatchObject({ ok: true, runResumed: false });
+    expect((await getRun(db, run.id))!.status).toBe("awaiting_approval"); // still waiting on the second
+    expect(await decide(db, escalate.id, "rejected", { by: "alice", reason: "Wrong team, this is a product question" })).toMatchObject({ runResumed: true });
+
+    const done = await advanceRun(db, run.id, deps(model, tools));
+    expect(done!.status).toBe("done");
+    expect(tools.log.map((c) => c.name)).toEqual(["send_reply"]);
+    expect((done!.toolCalls as ToolCallRecord[]).map((c) => [c.tool, c.approval])).toEqual([
+      ["send_reply", "approved"],
+      ["escalate_case", "rejected"],
+    ]);
+    expect(JSON.stringify(model.seen[1])).toContain("Rejected by approver: Wrong team, this is a product question");
+  });
+
+  it("two approvers click at once: the first decision wins, the second is refused", async () => {
+    const model = fakeModel(TRIAGE);
+    const run = await start(model, fakeTools());
+    await advanceRun(db, run.id, deps(model, fakeTools()));
+    const [approval] = await listApprovals(db, { runId: run.id });
+
+    expect(await decide(db, approval.id, "approved", { by: "alice" })).toMatchObject({ ok: true });
+    expect(await decide(db, approval.id, "rejected", { by: "bob" })).toMatchObject({ ok: false, reason: "already_decided" });
+    expect((await listApprovals(db, { runId: run.id }))[0]).toMatchObject({ status: "approved", decidedBy: "alice" });
+  });
+
+  it("an expired approval can't be decided, and the run stays paused", async () => {
+    const model = fakeModel(TRIAGE);
+    const run = await start(model, fakeTools());
+    await advanceRun(db, run.id, deps(model, fakeTools()));
+    const [approval] = await listApprovals(db, { runId: run.id });
+    await db.query("update approvals set expires_at = now() - interval '1 second' where id = $1", [approval.id]);
+
+    expect(await decide(db, approval.id, "approved", { by: "alice" })).toMatchObject({ ok: false, reason: "expired" });
+    expect((await getRun(db, run.id))!.status).toBe("awaiting_approval");
+    expect(await decide(db, "apr_nope", "approved", { by: "alice" })).toEqual({ ok: false, reason: "not_found" });
+  });
+
+  it("new approvals use the expiry setting at the time they're created", async () => {
+    await db.query("update settings set value = '120' where key = 'approval_expiry_seconds'");
+    const model = fakeModel(TRIAGE);
+    const run = await start(model, fakeTools());
+    await advanceRun(db, run.id, deps(model, fakeTools()));
+    const [approval] = await listApprovals(db, { runId: run.id });
+    expect(approval.expiresAt.getTime() - approval.createdAt.getTime()).toBe(120_000);
+  });
+
+  it("runAgent without an approver returns as soon as the run pauses", async () => {
+    const r = await runAgent("Triage support case CASE-1004.", { db, model: fakeModel(TRIAGE), tools: fakeTools() });
+    expect(r.status).toBe("awaiting_approval");
+    expect(await listApprovals(db, { runId: r.runId, status: "pending" })).toHaveLength(1);
   });
 });
 
@@ -102,8 +204,8 @@ describe("recovering from a crash", () => {
     expect(model.calls).toBe(1);
 
     await expireLease(run.id); // the crashed runner's lease runs out
-    const done = await advanceRun(db, run.id, deps(model, fakeTools())); // another runner picks it up
-    expect(done!.status).toBe("done");
+    const done = await drive(run.id, model, fakeTools()); // another runner picks it up
+    expect(done.status).toBe("done");
     expect(model.calls).toBe(3); // turns 2 and 3 only: turn 1 was NOT asked again
   });
 
@@ -116,14 +218,14 @@ describe("recovering from a crash", () => {
 
     await expireLease(run.id);
     const second = fakeTools();
-    await advanceRun(db, run.id, deps(model, second));
+    await drive(run.id, model, second);
     expect(second.log.map((c) => c.name)).toEqual(["search_knowledge_base", "update_case", "send_reply"]); // get_case not repeated
   });
 
   it("crash during a write: stops safely instead of guessing, and doesn't write again", async () => {
     const model = fakeModel([{ calls: [{ name: "send_reply", args: { body: "hi" } }] }, { text: "done" }]);
     const run = await start(model, fakeTools());
-    await expect(advanceRun(db, run.id, deps(model, fakeTools({ send_reply: crashOnce() })))).rejects.toThrow("simulated crash");
+    await expect(drive(run.id, model, fakeTools({ send_reply: crashOnce() }))).rejects.toThrow("simulated crash"); // approved, then crashed mid-send
     expect(((await getRun(db, run.id))!.pendingTurn as any).calls[0].state).toBe("executing"); // marked before it ran
 
     await expireLease(run.id);
@@ -211,8 +313,8 @@ describe("guardrails still hold", () => {
     const tools = fakeTools({ get_case: () => "POSSIBLE PROMPT INJECTION in customer text." });
     const asked: { tool: string; warnings: string[] }[] = [];
     const run = await start(model, tools);
-    const done = await advanceRun(db, run.id, deps(model, tools, { approve: async (c) => (asked.push(c), true) }));
-    expect(done!.suspectedInjection).toBe(true);
+    const done = await drive(run.id, model, tools, async (c) => (asked.push(c), true));
+    expect(done.suspectedInjection).toBe(true);
     expect(asked.map((a) => a.tool)).toEqual(["update_case"]);
     expect(asked[0].warnings[0]).toMatch(/prompt injection/);
   });

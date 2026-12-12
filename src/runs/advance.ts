@@ -5,7 +5,9 @@
 //   1. claim the lease (someone else has it: return null)
 //   2. finish a turn that was in progress, skipping tool calls already done
 //   3. loop: model call → checkpoint → each tool call → checkpoint → next step
-//   4. finish: done | step_limit | token_limit | failed
+//   4. a call needs a human: run the rest of the turn, then PAUSE (awaiting_approval,
+//      lease released, approvals saved) and return. decide() resumes it later.
+//   5. finish: done | step_limit | token_limit | failed
 //
 // While it runs, a heartbeat renews the lease. If the lease is lost (another
 // runner took over), the heartbeat cancels the step and nothing more is saved.
@@ -16,16 +18,15 @@ import { audit, type AuditEvent } from "../agent/audit.js";
 import type { ModelClient, ToolSpec } from "../agent/model.js";
 import type { ToolExecutor } from "../agent/tools.js";
 import { DEFAULT_LIMITS, isWriteTool, needsApproval, type Limits } from "../policy.js";
+import { insertApprovals, listApprovals, type Approval, type NewApproval } from "./approvals.js";
 import { claimLease, isFinal, LEASE_SECONDS, LeaseLostError, newLeaseOwner, pauseOrFinish, renewLease, saveCheckpoint } from "./store.js";
 import type { Run, RunChanges } from "./types.js";
-
-export type Approver = (call: { tool: string; args: Record<string, unknown>; warnings: string[] }) => Promise<boolean>;
 
 export interface ToolCallRecord {
   tool: string;
   args: Record<string, unknown>;
   write: boolean;
-  approval: "auto" | "policy" | "approved" | "rejected"; // auto = read, policy = low-risk write
+  approval: "auto" | "policy" | "approved" | "rejected" | "expired"; // auto = read, policy = low-risk write
   result: string;
 }
 
@@ -33,14 +34,16 @@ export interface ToolCallRecord {
  * A model turn whose tool calls are being run. Saved in runs.pending_turn so a
  * crash mid-turn resumes with only the calls that aren't done yet.
  *   pending → executing (writes only, saved BEFORE the write runs) → done
+ *   pending → awaiting (a human must decide; the run pauses) → executing → done, or → done as an error result
  */
 export interface PendingCall {
   index: number;
   id?: string;
   name: string;
   args: Record<string, unknown>;
-  state: "pending" | "executing" | "done";
+  state: "pending" | "awaiting" | "executing" | "done";
   write?: boolean;
+  warnings?: string[];
   approval?: ToolCallRecord["approval"];
   result?: string;
 }
@@ -52,7 +55,6 @@ export interface PendingTurn {
 export interface AdvanceDeps {
   model: ModelClient;
   tools: ToolExecutor;
-  approve: Approver;
   limits?: Limits;
   onEvent?: (e: { kind: "tool" | "thinking" | "text"; text: string }) => void;
   leaseSeconds?: number;
@@ -96,7 +98,7 @@ class Runner {
 
       for (;;) {
         if (this.run.pendingTurn) {
-          if (!(await this.finishTurn())) return this.run; // the turn ended the run
+          if ((await this.finishTurn()) !== "finished") return this.run; // paused for a human, or the turn ended the run
           if (this.run.totalTokens > this.limits.maxTokensPerRun) {
             this.emit({ type: "guardrail", step: this.run.step, rule: "token_budget", detail: `${this.run.totalTokens} > ${this.limits.maxTokensPerRun}` });
             return await this.end("token_limit", "Stopped: token budget for this run was used up.");
@@ -198,9 +200,14 @@ class Runner {
     await this.save({ step, totalTokens, contents, pendingTurn });
   }
 
-  /** Run every call in the saved turn that isn't done, then send all results to the model as one message. */
-  private async finishTurn(): Promise<boolean> {
+  /**
+   * Run every call in the saved turn that isn't done, then send all results to the model as one message.
+   * Calls that need a human are marked 'awaiting'; the rest of the turn still runs, then the run pauses.
+   * On resume, awaiting calls are settled by their decisions: approved ones run, the others become error results.
+   */
+  private async finishTurn(): Promise<"finished" | "paused" | "ended"> {
     const turn = structuredClone(this.run.pendingTurn) as PendingTurn;
+    let decisions: Map<number, Approval> | undefined; // this turn's approvals, loaded once when needed
     for (const call of turn.calls) {
       if (call.state === "done") continue;
       if (call.state === "executing" && call.write) {
@@ -210,15 +217,54 @@ class Runner {
         await this.end("failed", "", {
           error: `Stopped safely: ${call.name} (step ${turn.step}) was interrupted and may or may not have run. It was not retried; check the case by hand.`,
         });
-        return false;
+        return "ended";
+      }
+      if (call.state === "awaiting") {
+        decisions ??= new Map((await listApprovals(this.db, { runId: this.run.id, step: turn.step })).map((a) => [a.callIndex, a]));
+        const decided = decisions.get(call.index);
+        if (decided && decided.status !== "pending") await this.settleDecided(turn, call, decided);
+        continue; // still undecided: keep waiting
       }
       await this.runCall(turn, call); // a read left 'executing' is simply run again: reads are harmless
     }
+
+    const waiting = turn.calls.filter((c) => c.state === "awaiting");
+    if (waiting.length) {
+      await this.pause(turn, waiting.filter((c) => !decisions?.has(c.index)));
+      return "paused";
+    }
     const results = turn.calls.map((c) => ({ id: c.id, name: c.name, result: c.result ?? "" }));
     await this.save({ contents: [...this.run.contents, this.deps.model.toolResultsMessage(results)], pendingTurn: null });
-    return true;
+    return "finished";
   }
 
+  /**
+   * Pause: save the turn, insert one approval per waiting call, set 'awaiting_approval' and
+   * release the lease, all in one transaction. After this, no process holds anything for the run.
+   */
+  private async pause(turn: PendingTurn, needRows: PendingCall[]) {
+    this.checkLease();
+    const audits = this.events;
+    this.events = [];
+    const runEvents = audits.map(toRunEvent);
+    const fresh: NewApproval[] = needRows.map((c) => ({ step: turn.step, callIndex: c.index, callId: c.id, tool: c.name, args: c.args, warnings: c.warnings ?? [] }));
+    const waitingFor = turn.calls.filter((c) => c.state === "awaiting").length;
+
+    this.run = await pauseOrFinish(this.db, this.run, "awaiting_approval", { pendingTurn: turn }, runEvents, async (tx) => {
+      // Runs inside the pause transaction, before its events are written, so these events go in with it.
+      for (const a of await insertApprovals(tx, this.run.id, fresh)) {
+        const e: AuditEvent = { type: "approval_requested", step: turn.step, approvalId: a.id, tool: a.tool, expiresAt: a.expiresAt.toISOString() };
+        audits.push(e);
+        runEvents.push(toRunEvent(e));
+      }
+      const paused: AuditEvent = { type: "run_paused", step: turn.step, waitingFor };
+      audits.push(paused);
+      runEvents.push(toRunEvent(paused));
+    });
+    this.flushAudit(audits);
+  }
+
+  /** A call nobody has asked about yet: run it, or mark it 'awaiting' if a human must decide. */
   private async runCall(turn: PendingTurn, call: PendingCall) {
     const { name, args } = call;
     const tool = this.toolByName.get(name);
@@ -232,42 +278,58 @@ class Runner {
     }
 
     const write = isWriteTool(tool);
-    let approval: ToolCallRecord["approval"] = "auto";
     if (needsApproval(tool, { args, suspectedInjection: this.run.suspectedInjection })) {
       const warnings = this.run.suspectedInjection ? ["This case contains a suspected prompt injection. Check this action is what the case really needs."] : [];
-      approval = (await this.deps.approve({ tool: name, args, warnings })) ? "approved" : "rejected";
-      this.checkLease();
-    } else if (write) {
-      approval = "policy"; // low-risk write, allowed by policy without a human
+      Object.assign(call, { state: "awaiting", write, warnings }); // saved with the pause
+      return;
     }
-    Object.assign(call, { write, approval });
+    await this.execute(turn, call, write ? "policy" : "auto"); // policy = low-risk write, allowed without a human
+  }
 
-    let result: string;
+  /** An awaiting call whose approval was decided: run it if approved, otherwise tell the model why not. */
+  private async settleDecided(turn: PendingTurn, call: PendingCall, decided: Approval) {
+    if (decided.status === "approved") {
+      call.args = decided.args; // frozen at pause: exactly what the human saw
+      return this.execute(turn, call, "approved");
+    }
+    const approval = decided.status === "expired" ? "expired" : "rejected";
+    const result = JSON.stringify({
+      error:
+        approval === "expired"
+          ? "Not done: the approval expired before anyone decided. Do not retry this action; say what you would have done."
+          : `Rejected by approver: ${decided.reason ?? "(no reason given)"}. Do not retry this action.`,
+    });
+    this.emit({ type: "tool_call", step: turn.step, tool: call.name, args: call.args, write: true, approval, approver: decided.decidedBy ?? undefined });
+    await this.complete(turn, call, approval, result, this.run.suspectedInjection);
+  }
+
+  private async execute(turn: PendingTurn, call: PendingCall, approval: "auto" | "policy" | "approved") {
+    const { name, args } = call;
+    const write = approval !== "auto";
+    call.write = write;
+    if (write) {
+      call.state = "executing";
+      await this.save({ pendingTurn: turn }); // mark it BEFORE the write, so a crash can't hide that it started
+    }
+    const t1 = Date.now();
+    const out = await this.deps.tools.call(name, args, this.abort.signal);
+    this.checkLease();
     let suspectedInjection = this.run.suspectedInjection;
-    if (approval === "rejected") {
-      result = JSON.stringify({ error: "Rejected by human reviewer. Do not retry this action." });
-      this.emit({ type: "tool_call", step: turn.step, tool: name, args, write, approval, approver: "human" });
-    } else {
-      if (write) {
-        call.state = "executing";
-        await this.save({ pendingTurn: turn }); // mark it BEFORE the write, so a crash can't hide that it started
-      }
-      const t1 = Date.now();
-      const out = await this.deps.tools.call(name, args, this.abort.signal);
-      this.checkLease();
-      result = out.text;
-      if (result.includes("POSSIBLE PROMPT INJECTION") && !suspectedInjection) {
-        suspectedInjection = true;
-        this.emit({ type: "guardrail", step: turn.step, rule: "prompt_injection_flagged", detail: name });
-      }
-      const approver = approval === "approved" ? "human" : approval === "policy" ? "policy" : undefined;
-      this.emit({ type: "tool_call", step: turn.step, tool: name, args, write, approval, approver, ok: !out.isError, ms: Date.now() - t1 });
+    if (out.text.includes("POSSIBLE PROMPT INJECTION") && !suspectedInjection) {
+      suspectedInjection = true;
+      this.emit({ type: "guardrail", step: turn.step, rule: "prompt_injection_flagged", detail: name });
     }
+    const approver = approval === "approved" ? "human" : approval === "policy" ? "policy" : undefined;
+    this.emit({ type: "tool_call", step: turn.step, tool: name, args, write, approval, approver, ok: !out.isError, ms: Date.now() - t1 });
+    await this.complete(turn, call, approval, out.text, suspectedInjection);
+  }
 
-    Object.assign(call, { state: "done", result });
-    const record: ToolCallRecord = { tool: name, args, write, approval, result };
+  /** Mark the call done and save its result. */
+  private async complete(turn: PendingTurn, call: PendingCall, approval: ToolCallRecord["approval"], result: string, suspectedInjection: boolean) {
+    Object.assign(call, { state: "done", approval, result });
+    const record: ToolCallRecord = { tool: call.name, args: call.args, write: call.write ?? false, approval, result };
     await this.save({ pendingTurn: turn, toolCalls: [...this.run.toolCalls, record], suspectedInjection });
-    this.deps.onEvent?.({ kind: "tool", text: `${name}(${JSON.stringify(args)}) ${approval !== "auto" ? `[${approval}]` : ""}` });
+    this.deps.onEvent?.({ kind: "tool", text: `${call.name}(${JSON.stringify(call.args)}) ${approval !== "auto" ? `[${approval}]` : ""}` });
   }
 }
 

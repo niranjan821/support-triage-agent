@@ -184,8 +184,15 @@ The lease can't stop stale A from having already *run a write* before its save w
 
 `decide(approvalId, decision, { by, reason })` runs in one transaction:
 
-1. `update approvals set status = $decision, ... where id = $id and status = 'pending' and expires_at > now()`. Zero rows means someone already decided or it expired: report that and stop.
-2. If no approval in this run's set is still `pending`: set the run to `running` and call `scheduleAdvance(runId)` after the commit.
+1. Lock the run's row (`select ... for update`). Without it, two people deciding the last two approvals at the same moment could each still see the other's as `pending` (neither has committed yet), and neither would resume the run.
+2. `update approvals set status = $decision, ... where id = $id and status = 'pending' and expires_at > now()`. Zero rows means someone already decided or it expired: report that and stop.
+3. If no approval in this run's set is still `pending`: set the run to `running` (bumping its version) and return `runResumed: true`. The caller then calls `scheduleAdvance(runId)`, after the commit, so the runner sees the decision. (`decide()` stays a pure database function: the CLI wrapper advances the run itself, and the server will call `scheduleAdvance`.)
+
+The reason is optional. The model gets `Rejected by approver: <reason>` or `(no reason given)`, and an approved call runs with the args frozen in its approval row.
+
+**Who asks the human.** `advanceRun` never waits for a person: it pauses. In-process callers (the CLI and the evals, through `runAgent`/`driveRun`) see the pause, ask their approver about each pending approval and record the answers with `decide()`, the same path the approval panel will use. Without an approver, `runAgent` returns the run still `awaiting_approval`.
+
+**Low-risk writes in a paused turn** (allowed by policy) run before the pause, like reads. Each was judged safe on its own.
 
 ### Expiry
 
@@ -244,7 +251,7 @@ A fake model and fake CRM, so no API key is needed:
 - crash after a write and before the checkpoint: the write happens once
 - two `decide()` calls racing on the same approval: one wins
 - two `advanceRun()` calls racing on the same run: one advances
-- approval expires: the model gets the expiry message and the run continues
+- approval expires: `decide()` refuses it (done); the sweep marks it expired, the model gets the expiry message and the run continues (step 6)
 - mixed set: one approved, one rejected with a reason
 - the existing evals still pass, plus a new eval that pauses and resumes
 
@@ -253,7 +260,7 @@ A fake model and fake CRM, so no API key is needed:
 1. ✅ Migration, `src/db/client.ts` with PGlite for tests (Neon project created at demo/deploy time)
 2. ✅ `store.ts` (claim, fenced saves, pause/finish, events) and the status rules in `state.ts`, tested against PGlite
 3. ✅ Loop moved into `advanceRun` behind model and tool interfaces (fakes in tests, Gemini and MCP for real), heartbeat, runs keep their system prompt (migration 002); CLI and evals unchanged
-4. Approval sets, `decide()`, rejection reasons
+4. ✅ Approval sets, `decide()`, rejection reasons; a real pause (`awaiting_approval`, lease released) and resume; the CLI and evals answer approvals through `decide()`
 5. Idempotency keys in the MCP write tools
 6. Expiry, settings and sweep
 7. CLI commands and the demo

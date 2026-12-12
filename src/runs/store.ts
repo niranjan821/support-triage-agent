@@ -165,21 +165,33 @@ export async function renewLease(db: Queryable, run: Run, seconds = LEASE_SECOND
   return rows.length === 1;
 }
 
-/** Pause for approval or finish the run, and release the lease so any runner can pick it up next. Fenced. */
+/**
+ * Pause for approval or finish the run, and release the lease so any runner can pick it up next. Fenced.
+ * `alsoInTransaction` runs in the same transaction, after the fence passed: the pause uses it to
+ * insert its approvals, so a run is never paused without them (or approvals left for a run that isn't).
+ */
 export function pauseOrFinish(
   db: Db,
   run: Run,
   status: "awaiting_approval" | "done" | "failed" | "step_limit" | "token_limit",
   changes: RunChanges = {},
   events: RunEvent[] = [],
+  alsoInTransaction?: (tx: Queryable) => Promise<unknown>,
 ): Promise<Run> {
-  return fencedSave(db, run, { changes, events, status, release: true });
+  return fencedSave(db, run, { changes, events, status, release: true, alsoInTransaction });
 }
 
 async function fencedSave(
   db: Db,
   run: Run,
-  opts: { changes: RunChanges; events: RunEvent[]; status?: RunStatus; release: boolean; leaseSeconds?: number },
+  opts: {
+    changes: RunChanges;
+    events: RunEvent[];
+    status?: RunStatus;
+    release: boolean;
+    leaseSeconds?: number;
+    alsoInTransaction?: (tx: Queryable) => Promise<unknown>;
+  },
 ): Promise<Run> {
   if (!run.leaseOwner) throw new LeaseLostError(run.id, null); // never claimed: nothing to save with
   if (opts.status) assertTransition(run.status, opts.status);
@@ -218,6 +230,7 @@ async function fencedSave(
       params,
     );
     if (!row) throw new LeaseLostError(run.id, run.leaseOwner);
+    await opts.alsoInTransaction?.(tx);
     await appendEvents(tx, run.id, opts.events);
     return toRun(row);
   });

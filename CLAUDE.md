@@ -9,7 +9,7 @@ AI agent that triages support cases for Ledgerly, a fictional invoicing SaaS. It
 - `src/crm/`: SQLite repo and seed data
 - `src/db/`: Postgres client for saved run state (Neon if `DATABASE_URL` is set, else PGlite in `data/pglite`, in memory in tests) and the migration runner
 - `db/migrations/`: numbered plain SQL files, applied in order
-- `src/runs/`: saved runs (pausable, resumable): the agent loop `advanceRun`, status rules, leases and fenced saves. Design: `docs/design/pausable-runs.md`
+- `src/runs/`: saved runs (pausable, resumable): the agent loop `advanceRun`, approvals and `decide()`, status rules, leases and fenced saves. Design: `docs/design/pausable-runs.md`
 - `tests/fakes.ts`: fake model and tools for testing the loop without an API key
 - `evals/`: scenario evals (code checks plus an LLM judge); CI fails below an 85% pass rate
 
