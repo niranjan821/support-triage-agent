@@ -121,6 +121,15 @@ export function escalateCase(db: Db, caseId: string, team: string, reason: strin
   return { escalated: true, case_id: caseId, team };
 }
 
+/** Keys are kept this long: longer than any approval can wait (7 days max) plus its retries. */
+export const IDEMPOTENCY_KEY_DAYS = 8;
+
+/** Delete idempotency keys older than `days`. The CRM cleans up its own table. Returns how many. */
+export function pruneIdempotencyKeys(db: Db, days = IDEMPOTENCY_KEY_DAYS, nowMs = Date.now()) {
+  const cutoff = new Date(nowMs - days * 86400_000).toISOString();
+  return Number(db.prepare(`DELETE FROM idempotency_keys WHERE created_at < ?`).run(cutoff).changes);
+}
+
 export class IdempotencyConflictError extends Error {
   constructor(readonly key: string) {
     super(`Idempotency key ${key} was already used for a different call. Not done.`);

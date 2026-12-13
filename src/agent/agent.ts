@@ -140,7 +140,7 @@ export async function driveRun(db: Db, runId: string, deps: AdvanceDeps, approve
       continue;
     }
     const next = await advanceRun(db, runId, deps);
-    if (!next) throw new Error(`Run ${runId} was taken over by another runner`);
+    if (!next) throw new Error(`Run ${runId} couldn't be claimed: another runner has it, or it's out of attempts`);
     run = next;
   }
   return run;

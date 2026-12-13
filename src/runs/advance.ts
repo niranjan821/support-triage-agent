@@ -19,7 +19,7 @@ import type { ModelClient, ToolSpec } from "../agent/model.js";
 import { supportsIdempotency, type ToolExecutor } from "../agent/tools.js";
 import { DEFAULT_LIMITS, isWriteTool, needsApproval, type Limits } from "../policy.js";
 import { insertApprovals, listApprovals, type Approval, type NewApproval } from "./approvals.js";
-import { claimLease, isFinal, LEASE_SECONDS, LeaseLostError, newLeaseOwner, pauseOrFinish, renewLease, saveCheckpoint } from "./store.js";
+import { claimLease, isFinal, LEASE_SECONDS, LeaseLostError, newLeaseOwner, pauseOrFinish, recordFailure, renewLease, saveCheckpoint } from "./store.js";
 import type { Run, RunChanges } from "./types.js";
 
 export interface ToolCallRecord {
@@ -116,7 +116,9 @@ class Runner {
       // Lost the lease: another runner owns the run now. Drop everything, save nothing.
       if (err instanceof LeaseLostError || this.abort.signal.aborted) return null;
       // Anything else (e.g. the model API down after all retries) is treated like a crash:
-      // the run stays at its last checkpoint and the lease runs out, so it can be retried.
+      // the run stays at its last checkpoint. Save why and release the lease, so the sweep
+      // can retry it straight away; after MAX_ATTEMPTS it gives up with this error.
+      await recordFailure(this.db, this.run, err instanceof Error ? err.message : String(err)).catch(() => {});
       throw err;
     } finally {
       clearInterval(heartbeat);

@@ -21,6 +21,9 @@ export function createServer(db = crm.openDb()) {
   // Write tools dedupe by idempotency key, and say so in their listing.
   const IDEMPOTENT = { [IDEMPOTENT_TOOL]: true };
   db.exec(crm.SCHEMA); // creates tables added since the CRM was seeded (IF NOT EXISTS)
+  // Old idempotency keys: delete at startup and once a day. The CRM owns this table, so it cleans it.
+  crm.pruneIdempotencyKeys(db);
+  setInterval(() => crm.pruneIdempotencyKeys(db), 86400_000).unref();
 
   /** Run a write. With a key in the request's _meta, a repeat returns the first result instead of writing again. */
   const write = <T>(tool: string, args: unknown, extra: { _meta?: Record<string, unknown> }, fn: () => T) => {

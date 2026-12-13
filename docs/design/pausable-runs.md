@@ -134,7 +134,9 @@ The lease is renewed on every checkpoint, and by a heartbeat while a step runs, 
 - a read left `executing` is simply run again (reads are harmless)
 - a write left `executing` may or may not have happened. If the tool dedupes by idempotency key, it's simply run again with the same key (see "The hard parts"). If it doesn't, the run ends `failed` with a clear reason instead of guessing.
 
-**Errors are treated like crashes.** If something fails after all retries (e.g. the model API is down), `advanceRun` throws and leaves the run at its last checkpoint; the lease runs out and the run can be retried. Retry counting and giving up after N attempts come with the sweep (build step 6).
+**Errors are treated like crashes.** If something fails after all retries (e.g. the model API is down), `advanceRun` saves the message in `last_error`, releases the lease (so the sweep can retry at once) and throws; the run stays at its last checkpoint.
+
+**Retry limit.** Every claim adds 1 to `runs.attempts`, and a pause resets it to 0, so the count is "attempts since the last pause". A long run with many approvals is never punished for its normal resumes; a run that fails at the same point every time stops. A run with `MAX_RUN_ATTEMPTS` (default 3) attempts can't be claimed; the sweep ends it as `failed` with "Gave up after 3 attempts: <last error>" (or "the runner stopped without reporting an error" if it died silently). Counting since the last *checkpoint* instead would loop: a run that saves `executing` and then crashes would reset itself every time.
 
 ### Leases and fencing
 
@@ -198,10 +200,12 @@ The reason is optional. The model gets `Rejected by approver: <reason>` or `(no 
 
 Cloud Run scales to zero, so there's no always-on timer. Expiry is enforced **lazily** plus a **sweep**:
 
-- Any read of approvals (panel, CLI) and `decide()` first mark overdue `pending` approvals as `expired`, and schedule their runs.
-- `sweep()` does the same for all runs. It runs on server start, and in production on a Cloud Scheduler call (for example every 5 minutes).
+- `expireApprovals()` marks overdue `pending` approvals as `expired` and resumes each run whose turn is now settled. It takes the same run row lock as `decide()`, so an expiry and a last-second click on the same run take turns. "Resume once nothing in the set is pending" lives in one helper shared by both.
+- It's an explicit call, not hidden inside `listApprovals()` (a read that secretly writes is surprising). The approvals panel and CLI call it before listing, so an expired approval shows as expired the moment anyone looks. `decide()` already refuses an overdue approval.
+- `sweep()` (`src/runs/sweep.ts`): expire approvals, give up on runs out of attempts, then `schedule` every `queued`/`running` run with no lease or an expired one. It runs on server start and on a timer locally, and from Cloud Scheduler in production (for example every 5 minutes).
+- On resume, an expired call reaches the model as "Not done: the approval expired before anyone decided" and the run continues.
 
-The expiry setting is stored in `settings.approval_expiry_seconds` (default `86400`). The approver panel has a control with presets (1 min, 5 min, 1 h, 24 h) and a custom value. CLI: `npm run settings -- approval-expiry 2m`.
+The expiry setting is stored in `settings.approval_expiry_seconds` (default `86400`, allowed 1 minute to 7 days; `src/runs/settings.ts`). The approver panel has a control with presets (1 min, 5 min, 1 h, 24 h) and a custom value. CLI: `npm run settings -- approval-expiry 2m`.
 
 ## The hard parts
 
@@ -212,7 +216,7 @@ The expiry setting is stored in `settings.approval_expiry_seconds` (default `864
    - The CRM server checks the key, does the write and saves the key with its result in the `idempotency_keys` table, **all in one SQLite transaction** (`BEGIN IMMEDIATE`, so two servers can't both see a new key). A crash leaves all of it or none, so "no saved key" really means "not written".
    - Same key, same call: no write, the saved result comes back marked `replayed: true`. Same key, different arguments (hashed over canonical JSON, since jsonb doesn't keep key order): refused, because that's a bug, not a retry.
    - **Tools opt in.** A write tool lists `_meta: { "ledgerly/idempotent": true }`. Only then does the agent retry a write left `executing`; for any other tool it still stops safely. The agent can connect to other MCP servers, and a tool that ignored the key would write twice.
-   - Keys are kept for now; the sweep (step 6) can delete old ones (e.g. after 7 days, longer than any approval can wait).
+   - The CRM deletes its own keys after 8 days (longer than the 7-day maximum approval wait, plus retries), at startup and once a day. The keys live in the CRM's database, so the agent doesn't reach into it, and no "cleanup" tool is exposed where the model could see it.
    - **Real email is outside the transaction.** Our `send_reply` only writes to the CRM. A real one would use an **outbox**: the transaction saves an "email to send" row, and a separate sender delivers it using the email provider's own idempotency key.
 3. **Races.** Two approvers clicking at once: the conditional update in `decide()` lets only one win. Two instances resuming the same run: the lease lets only one advance it.
 4. **Stale approvals.** Before running an approved write, check the case is still open. If it isn't, return an error result to the model instead of writing.
@@ -238,13 +242,16 @@ In an interactive terminal, `triage` still asks right away. That's the same `dec
 ```
 db/migrations/001_runs.sql
 db/migrations/002_run_system_prompt.sql
+db/migrations/003_run_attempts.sql   attempts + last_error, for the retry limit
 src/db/client.ts          Postgres driver (Neon) or PGlite, chosen by env
 src/runs/types.ts         Run and RunStatus types
 src/runs/state.ts         allowed status changes
 src/runs/store.ts         load/save runs, leases, events
 src/runs/advance.ts       advanceRun: the step loop, turn progress, heartbeat
-src/runs/approvals.ts     createApprovalSet, decide, expire, sweep
-src/runs/schedule.ts      scheduleAdvance: direct call now, Cloud Tasks later
+src/runs/approvals.ts     insertApprovals, decide, expireApprovals
+src/runs/settings.ts      approval expiry setting
+src/runs/sweep.ts         sweep: expire, give up, schedule stuck runs
+src/runs/schedule.ts      scheduleAdvance: in-process now, Cloud Tasks later
 src/agent/agent.ts        system prompt, startRun, runAgent (advance until done, for CLI and evals)
 src/agent/model.ts        ModelClient interface + Gemini implementation
 src/agent/tools.ts        ToolExecutor interface + MCP implementation
@@ -258,7 +265,9 @@ A fake model and fake CRM, so no API key is needed:
 - crash after a write and before the checkpoint: the retry uses the same key and the write happens once (agent tests with a deduping fake; CRM tests for the transaction; a real MCP client/server round trip for `_meta`)
 - two `decide()` calls racing on the same approval: one wins
 - two `advanceRun()` calls racing on the same run: one advances
-- approval expires: `decide()` refuses it (done); the sweep marks it expired, the model gets the expiry message and the run continues (step 6)
+- approval expires: `decide()` refuses it; `expireApprovals` marks it expired, the model gets the expiry message and the run continues; halfway through a set, decided ones keep their decision
+- the sweep schedules exactly the runs nobody is advancing (crashed, never started, resumed but not advanced) and leaves live leases and waiting runs alone
+- a run that keeps failing is retried, then given up after 3 attempts with its last error; a pause resets the count
 - mixed set: one approved, one rejected with a reason
 - the existing evals still pass, plus a new eval that pauses and resumes
 
@@ -269,7 +278,7 @@ A fake model and fake CRM, so no API key is needed:
 3. ✅ Loop moved into `advanceRun` behind model and tool interfaces (fakes in tests, Gemini and MCP for real), heartbeat, runs keep their system prompt (migration 002); CLI and evals unchanged
 4. ✅ Approval sets, `decide()`, rejection reasons; a real pause (`awaiting_approval`, lease released) and resume; the CLI and evals answer approvals through `decide()`
 5. ✅ Idempotency keys in the MCP write tools; interrupted writes are retried with the same key (tools that opt in)
-6. Expiry, settings and sweep
+6. ✅ Expiry, settings and sweep; retry limit (migration 003); the CRM deletes idempotency keys after 8 days
 7. CLI commands and the demo
 8. Pause/resume eval
 

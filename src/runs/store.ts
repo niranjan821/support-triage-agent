@@ -16,6 +16,9 @@ import type { NewRun, Run, RunChanges, RunEvent, RunStatus } from "./types.js";
 
 export const LEASE_SECONDS = Number(process.env.LEASE_SECONDS ?? 60);
 
+/** Claims allowed since the last pause. After that the sweep ends the run as failed. */
+export const MAX_ATTEMPTS = Number(process.env.MAX_RUN_ATTEMPTS ?? 3);
+
 /** Names this process. On Cloud Run the hostname says which instance it was. */
 export const WORKER_ID = `${os.hostname()}-${process.pid}`;
 
@@ -55,6 +58,8 @@ interface RunRow {
   lease_owner: string | null;
   lease_until: Date | null;
   version: number;
+  attempts: number;
+  last_error: string | null;
   created_at: Date;
   updated_at: Date;
 }
@@ -78,6 +83,8 @@ const toRun = (r: RunRow): Run => ({
   leaseOwner: r.lease_owner,
   leaseUntil: r.lease_until,
   version: r.version,
+  attempts: r.attempts,
+  lastError: r.last_error,
   createdAt: r.created_at,
   updatedAt: r.updated_at,
 });
@@ -124,22 +131,32 @@ export async function listRuns(db: Queryable, opts: { status?: RunStatus; limit?
 /**
  * Take the lease on a run, if nobody holds it or the holder's lease ran out.
  * Checking and taking happen in ONE statement, so two runners racing can't both win.
- * Returns the run (status now 'running', version bumped), or null if someone else has it
- * or the run isn't in a state to be advanced.
+ * Each claim counts as an attempt; a run that has used up its attempts can't be claimed
+ * (the sweep ends it as failed).
+ * Returns the run (status now 'running', version bumped), or null if someone else has it,
+ * the run isn't in a state to be advanced, or it's out of attempts.
  */
-export async function claimLease(db: Db, runId: string, owner = newLeaseOwner(), seconds = LEASE_SECONDS): Promise<Run | null> {
+export async function claimLease(
+  db: Db,
+  runId: string,
+  owner = newLeaseOwner(),
+  seconds = LEASE_SECONDS,
+  maxAttempts = MAX_ATTEMPTS,
+): Promise<Run | null> {
   const [row] = await db.query<RunRow>(
     `update runs
      set lease_owner = $2,
          lease_until = now() + make_interval(secs => $3),
          status = 'running',
+         attempts = attempts + 1,
          version = version + 1,
          updated_at = now()
      where id = $1
        and status in ('queued', 'running')
        and (lease_until is null or lease_until < now())
+       and attempts < $4
      returning *`,
-    [runId, owner, seconds],
+    [runId, owner, seconds, maxAttempts],
   );
   return row ? toRun(row) : null;
 }
@@ -209,6 +226,8 @@ async function fencedSave(
     params.push(opts.status);
     sets.push(`status = $${params.length}`);
   }
+  // Pausing is a normal end of an attempt: the next resume starts a fresh count.
+  if (opts.status === "awaiting_approval") sets.push("attempts = 0");
   if (opts.release) {
     sets.push("lease_owner = null", "lease_until = null");
   } else {
@@ -233,6 +252,67 @@ async function fencedSave(
     await opts.alsoInTransaction?.(tx);
     await appendEvents(tx, run.id, opts.events);
     return toRun(row);
+  });
+}
+
+/**
+ * An attempt failed with an error (e.g. the model API down after all retries). Save why,
+ * and release the lease so the sweep can retry it at once instead of waiting for it to run out.
+ * Fenced like a save; if the fence fails, someone else owns the run and there's nothing to do.
+ */
+export async function recordFailure(db: Queryable, run: Run, message: string): Promise<boolean> {
+  const rows = await db.query(
+    `update runs set last_error = $4, lease_owner = null, lease_until = null, version = version + 1, updated_at = now()
+     where id = $1 and lease_owner = $2 and version = $3
+     returning id`,
+    [run.id, run.leaseOwner, run.version, message.slice(0, 2000)],
+  );
+  return rows.length === 1;
+}
+
+/**
+ * Runs that should be advancing but nobody is: queued or running, with no lease or an
+ * expired one (the runner crashed, the run was never started, or it was resumed and the
+ * trigger was lost). Only those with attempts left; the others are for giveUpOnRuns.
+ */
+export async function findStuckRuns(db: Queryable, maxAttempts = MAX_ATTEMPTS, limit = 100): Promise<string[]> {
+  const rows = await db.query<{ id: string }>(
+    `select id from runs
+     where status in ('queued', 'running')
+       and (lease_until is null or lease_until < now())
+       and attempts < $1
+     order by updated_at
+     limit $2`,
+    [maxAttempts, limit],
+  );
+  return rows.map((r) => r.id);
+}
+
+/**
+ * End runs that used up their attempts and aren't being advanced right now, as failed,
+ * with the last error. Only 'running' ones: a run is 'running' once claimed, and running → failed
+ * is an allowed change. pending_turn is kept, to show where it got stuck.
+ */
+export async function giveUpOnRuns(db: Db, maxAttempts = MAX_ATTEMPTS): Promise<string[]> {
+  return db.transaction(async (tx) => {
+    const rows = await tx.query<{ id: string; attempts: number; step: number; total_tokens: number; error: string }>(
+      `update runs
+       set status = 'failed',
+           error = 'Gave up after ' || attempts || ' attempts: ' || coalesce(last_error, 'the runner stopped without reporting an error'),
+           lease_owner = null, lease_until = null, version = version + 1, updated_at = now()
+       where status = 'running'
+         and attempts >= $1
+         and (lease_until is null or lease_until < now())
+       returning id, attempts, step, total_tokens, error`,
+      [maxAttempts],
+    );
+    for (const r of rows) {
+      await appendEvents(tx, r.id, [
+        { type: "guardrail", data: { step: r.step, rule: "retry_limit", detail: r.error } },
+        { type: "run_end", data: { status: "failed", steps: r.step, totalTokens: r.total_tokens } },
+      ]);
+    }
+    return rows.map((r) => r.id);
   });
 }
 

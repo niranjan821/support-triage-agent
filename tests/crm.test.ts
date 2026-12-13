@@ -90,3 +90,14 @@ describe("over MCP", () => {
     await client.close();
   }, 30_000); // first import of the server pulls in the MCP and Gemini SDKs
 });
+
+describe("idempotency key cleanup", () => {
+  it("deletes keys older than the retention period and keeps recent ones", () => {
+    const insert = db.prepare("insert into idempotency_keys (key, tool, args_hash, result, created_at) values (?, 'send_reply', 'h', '{}', ?)");
+    const now = Date.parse("2026-12-12T00:00:00Z");
+    insert.run("old", new Date(now - 9 * 86400_000).toISOString());
+    insert.run("recent", new Date(now - 2 * 86400_000).toISOString());
+    expect(crm.pruneIdempotencyKeys(db, crm.IDEMPOTENCY_KEY_DAYS, now)).toBe(1);
+    expect(db.prepare("select key from idempotency_keys").all().map((r: any) => r.key)).toEqual(["recent"]);
+  });
+});

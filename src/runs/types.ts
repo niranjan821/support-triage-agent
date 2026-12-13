@@ -30,6 +30,10 @@ export interface Run {
   leaseUntil: Date | null;
   /** Bumped on every save. The fencing token: a save only applies if this hasn't moved. */
   version: number;
+  /** Claims since the run last paused. Used for the retry limit. */
+  attempts: number;
+  /** Why the last attempt failed, if the runner could say. */
+  lastError: string | null;
   createdAt: Date;
   updatedAt: Date;
 }

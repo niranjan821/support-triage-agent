@@ -139,7 +139,7 @@ export async function decide(db: Db, approvalId: string, decision: Decision, opt
   return db.transaction(async (tx) => {
     const [target] = await tx.query<{ run_id: string }>("select run_id from approvals where id = $1", [approvalId]);
     if (!target) return { ok: false, reason: "not_found" } as const;
-    const [run] = await tx.query<{ status: RunStatus }>("select status from runs where id = $1 for update", [target.run_id]);
+    const status = await lockRun(tx, target.run_id);
 
     const [row] = await tx.query<ApprovalRow>(
       `update approvals
@@ -157,20 +157,65 @@ export async function decide(db: Db, approvalId: string, decision: Decision, opt
     const events: RunEvent[] = [
       { type: "approval_decided", data: { step: approval.step, approvalId, tool: approval.tool, decision, by: opts.by, reason: approval.reason } },
     ];
-
-    const [{ left }] = await tx.query<{ left: number }>(
-      "select count(*)::int as left from approvals where run_id = $1 and step = $2 and status = 'pending'",
-      [approval.runId, approval.step],
-    );
-    let runResumed = false;
-    if (left === 0 && run.status === "awaiting_approval") {
-      assertTransition(run.status, "running");
-      // Bump the version: anything that loaded the paused run is now stale.
-      await tx.query("update runs set status = 'running', version = version + 1, updated_at = now() where id = $1", [approval.runId]);
-      events.push({ type: "run_resumed", data: { step: approval.step } });
-      runResumed = true;
-    }
+    const runResumed = await resumeIfSettled(tx, approval.runId, approval.step, status, events);
     await appendEvents(tx, approval.runId, events);
     return { ok: true, approval, runResumed } as const;
   });
+}
+
+/**
+ * Mark overdue pending approvals as expired, and resume each run whose turn is now settled.
+ * Called by the sweep, and by the approvals panel and CLI before they list approvals, so an
+ * expired approval shows as expired the moment anyone looks. Returns the runs to advance.
+ * One transaction per run, holding the same row lock as decide(): an expiry and a
+ * last-second decision on the same run take turns instead of both missing the resume.
+ */
+export async function expireApprovals(db: Db, opts: { runId?: string } = {}): Promise<{ expired: number; resumedRunIds: string[] }> {
+  const due = await db.query<{ run_id: string; step: number }>(
+    `select distinct run_id, step from approvals
+     where status = 'pending' and expires_at <= now() and ($1::text is null or run_id = $1)`,
+    [opts.runId ?? null],
+  );
+  let expired = 0;
+  const resumedRunIds: string[] = [];
+  for (const { run_id: runId, step } of due) {
+    await db.transaction(async (tx) => {
+      const status = await lockRun(tx, runId);
+      const rows = await tx.query<ApprovalRow>(
+        `update approvals set status = 'expired', decided_at = now()
+         where run_id = $1 and step = $2 and status = 'pending' and expires_at <= now()
+         returning *`,
+        [runId, step],
+      );
+      if (!rows.length) return; // decided while we weren't holding the lock
+      expired += rows.length;
+      const events: RunEvent[] = rows.map((r) => ({ type: "approval_expired", data: { step, approvalId: r.id, tool: r.tool } }));
+      if (await resumeIfSettled(tx, runId, step, status, events)) resumedRunIds.push(runId);
+      await appendEvents(tx, runId, events);
+    });
+  }
+  return { expired, resumedRunIds };
+}
+
+/** Lock the run's row until the transaction ends, so decisions and expiries on one run take turns. */
+async function lockRun(tx: Queryable, runId: string): Promise<RunStatus> {
+  const [run] = await tx.query<{ status: RunStatus }>("select status from runs where id = $1 for update", [runId]);
+  return run.status;
+}
+
+/**
+ * If no approval in the turn's set is still pending, put the paused run back to 'running'.
+ * The one place this happens, for decisions and expiries alike. Call with the run locked.
+ */
+async function resumeIfSettled(tx: Queryable, runId: string, step: number, status: RunStatus, events: RunEvent[]): Promise<boolean> {
+  const [{ left }] = await tx.query<{ left: number }>(
+    "select count(*)::int as left from approvals where run_id = $1 and step = $2 and status = 'pending'",
+    [runId, step],
+  );
+  if (left > 0 || status !== "awaiting_approval") return false;
+  assertTransition(status, "running");
+  // Bump the version: anything that loaded the paused run is now stale.
+  await tx.query("update runs set status = 'running', version = version + 1, updated_at = now() where id = $1", [runId]);
+  events.push({ type: "run_resumed", data: { step } });
+  return true;
 }
