@@ -26,6 +26,8 @@
     "@electric-sql/pglite": "^0.6.3",
     "@google/genai": "^3.6.1",
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "@neon/config": "^1.14.20",
+    "@neon/env": "^2.1.23",
     "dotenv": "^18.0.10",
     "pg": "^8.23.1",
     "zod": "^4.6.7"
