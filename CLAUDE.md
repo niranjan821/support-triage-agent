@@ -7,9 +7,10 @@ AI agent that triages support cases for Ledgerly, a fictional invoicing SaaS. It
 - `src/policy.ts`: risk-tier approval rules and guardrails, enforced in code
 - `src/rag/`: embedding index and search
 - `src/crm/`: SQLite repo and seed data
-- `src/db/`: Postgres client for saved run state (Neon if `DATABASE_URL` is set, else PGlite in `data/pglite`, in memory in tests) and the migration runner
+- `src/db/`: Postgres client for saved run state (Neon if `DATABASE_URL` is set, else PGlite in `data/pglite`, in memory in tests; a lock file keeps PGlite to one process) and the migration runner
 - `db/migrations/`: numbered plain SQL files, applied in order
 - `src/runs/`: saved runs (pausable, resumable): the agent loop `advanceRun`, approvals and `decide()`, expiry and the `sweep`, retry limit, status rules, leases and fenced saves. Design: `docs/design/pausable-runs.md`
+- `src/cli.ts`, `src/cli/`: command line; each command takes a `CliContext` (db, output, connect) so tests run it with fakes. Demo: `docs/demo.md`
 - `tests/fakes.ts`: fake model and tools for testing the loop without an API key
 - `evals/`: scenario evals (code checks plus an LLM judge); CI fails below an 85% pass rate
 
@@ -20,8 +21,12 @@ npm install
 cp .env.example .env          # needs a Gemini API key
 npm run setup                 # seed CRM + migrate run-state DB + build KB index
 npm run db:migrate            # apply new db/migrations/*.sql
-npm run triage -- CASE-1004   # add --readonly to block writes
+npm run triage -- CASE-1004   # --readonly blocks writes; --detach leaves a pause waiting
 npm run chat
+npm run runs                  # runs + approvals waiting; npm run show -- run_x for one run
+npm run approve -- apr_x      # npm run reject -- apr_x --reason "..."
+npm run settings -- approval-expiry 2m
+npm run worker                # sweep + advance until Ctrl+C (npm run sweep: one pass)
 npm run mcp                   # run the MCP server alone
 npm run eval                  # npm run eval -- --only <name>
 npm test                      # unit tests, no API key needed

@@ -226,16 +226,26 @@ The expiry setting is stored in `settings.approval_expiry_seconds` (default `864
 ## CLI (before the web UI exists)
 
 ```bash
-npm run triage -- CASE-1004          # starts a run; pauses if approval is needed
-npm run runs                         # list runs and pending approvals
-npm run approve -- <approvalId>
-npm run reject  -- <approvalId> --reason "too vague"
-npm run settings -- approval-expiry 2m
+npm run triage -- CASE-1004 [--detach]   # start a run; at a pause, ask here, or leave it waiting
+npm run runs                             # recent runs, and the approvals waiting with "expires in"
+npm run show -- run_x                    # one run's approvals and timeline (from run_events)
+npm run approve -- apr_x [--by alice]
+npm run reject  -- apr_x --reason "too vague"
+npm run settings -- approval-expiry 2m   # with no value: show it
+npm run sweep                            # one pass of the sweep, advancing what it finds
+npm run worker                           # sweep every WORKER_INTERVAL_SECONDS (10) until Ctrl+C
 ```
 
-In an interactive terminal, `triage` still asks right away. That's the same `decide()` call the panel will make.
+- **`triage` at a pause:** in a terminal it asks right away (and asks for an optional reason on reject). With `--detach`, or when input isn't a terminal (piped, CI), it leaves the run `awaiting_approval` and exits: leaving it waiting is safer than reading an answer from input that was never meant for the question.
+- **`approve`/`reject`** go through `decide()`, the same call the panel will make. If it was the turn's last open decision, the command advances the resumed run itself and prints what it does. If a worker is running too, the two race for the claim and the lease lets exactly one have it (`approve` then says another runner has it).
+- **`runs`, `show` and `approve`** call `expireApprovals()` first, so an overdue approval never shows as waiting.
+- **`worker`** is the local stand-in for Cloud Scheduler + Cloud Tasks: one process sweeps and advances. Ctrl+C (or SIGTERM, which Cloud Run sends) stops new work and lets runs in progress finish; a second Ctrl+C stops at once, leaving the lease to run out.
+- **Every claim writes a `run_claimed` event** (owner and attempt) in the same statement as the claim (a data-modifying CTE), so the timeline shows which process advanced each part of a run, and a takeover after a crash is visible.
+- **One process at a time on PGlite.** PGlite keeps its files in one folder with no lock of its own, so two processes would corrupt it. `openDb` takes a lock file (`data/pglite.lock`, holding the pid) and refuses a second process with a clear error; a lock left by a dead process is taken over. Running a worker next to other commands needs Postgres (`DATABASE_URL`, Neon).
 
-**Demo:** triage a case, kill the process while it waits, approve from another terminal, and watch the run finish. Then set expiry to 1 minute, start another run, wait, and watch it continue with "approval expired".
+Code: `src/cli.ts` parses arguments and wires in Gemini and MCP; each command is in `src/cli/` and takes a `CliContext` (database, output, `connect()`), so tests run the commands against PGlite in memory with the fakes.
+
+**Demo:** `docs/demo.md`.
 
 ## Code layout
 
@@ -252,6 +262,8 @@ src/runs/approvals.ts     insertApprovals, decide, expireApprovals
 src/runs/settings.ts      approval expiry setting
 src/runs/sweep.ts         sweep: expire, give up, schedule stuck runs
 src/runs/schedule.ts      scheduleAdvance: in-process now, Cloud Tasks later
+src/cli.ts                argument parsing; wires in Gemini + MCP
+src/cli/                  one file per command (triage/chat, runs/show, approve/reject, settings, sweep/worker)
 src/agent/agent.ts        system prompt, startRun, runAgent (advance until done, for CLI and evals)
 src/agent/model.ts        ModelClient interface + Gemini implementation
 src/agent/tools.ts        ToolExecutor interface + MCP implementation
@@ -269,6 +281,7 @@ A fake model and fake CRM, so no API key is needed:
 - the sweep schedules exactly the runs nobody is advancing (crashed, never started, resumed but not advanced) and leaves live leases and waiting runs alone
 - a run that keeps failing is retried, then given up after 3 attempts with its last error; a pause resets the count
 - mixed set: one approved, one rejected with a reason
+- CLI commands against PGlite with the fakes: listing, approve/reject (including too late, already decided, and a worker winning the claim), `--detach`, settings validation, the worker stopping cleanly, the PGlite lock
 - the existing evals still pass, plus a new eval that pauses and resumes
 
 ## Build order
@@ -279,7 +292,7 @@ A fake model and fake CRM, so no API key is needed:
 4. ✅ Approval sets, `decide()`, rejection reasons; a real pause (`awaiting_approval`, lease released) and resume; the CLI and evals answer approvals through `decide()`
 5. ✅ Idempotency keys in the MCP write tools; interrupted writes are retried with the same key (tools that opt in)
 6. ✅ Expiry, settings and sweep; retry limit (migration 003); the CRM deletes idempotency keys after 8 days
-7. CLI commands and the demo
+7. ✅ CLI commands (`runs`, `show`, `approve`, `reject`, `settings`, `sweep`, `worker`, `triage --detach`), `run_claimed` events, PGlite lock, `docs/demo.md`
 8. Pause/resume eval
 
 ## Open questions

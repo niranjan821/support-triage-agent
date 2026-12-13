@@ -4,6 +4,7 @@
 //   in memory for tests, saved to data/pglite for local dev.
 // Both speak the same SQL, so the code above this file never knows which one it has.
 import "../env.js";
+import fs from "node:fs";
 import path from "node:path";
 import pg from "pg";
 import { PGlite } from "@electric-sql/pglite";
@@ -68,7 +69,14 @@ function openPostgres(url: string): Db {
 }
 
 async function openPglite(dir?: string): Promise<Db> {
-  const lite = await PGlite.create(dir);
+  const unlock = dir ? lockDir(dir) : () => {};
+  let lite: PGlite;
+  try {
+    lite = await PGlite.create(dir);
+  } catch (err) {
+    unlock();
+    throw err;
+  }
   type LiteTx = Pick<PGlite, "query" | "exec">;
   const wrap = (c: LiteTx): Queryable => ({
     query: async <T>(sql: string, params?: Params) => (await c.query<T>(sql, params)).rows,
@@ -78,6 +86,54 @@ async function openPglite(dir?: string): Promise<Db> {
     engine: "pglite",
     ...wrap(lite),
     transaction: (fn) => lite.transaction((tx) => fn(wrap(tx))),
-    close: () => lite.close(),
+    close: () => lite.close().finally(unlock),
   };
+}
+
+export class DbBusyError extends Error {
+  constructor(dir: string, pid: number) {
+    super(
+      `The local database (${dir}) is open in another process (pid ${pid}). PGlite allows one process at a time: ` +
+        `stop that one, or set DATABASE_URL to use Postgres (Neon) so several processes can share it.`,
+    );
+    this.name = "DbBusyError";
+  }
+}
+
+/**
+ * PGlite keeps its files in one folder and has no lock of its own: two processes writing to
+ * it would corrupt it. Take a lock file holding our pid; a lock left by a process that died
+ * is taken over. Returns the function that releases it.
+ */
+function lockDir(dir: string): () => void {
+  fs.mkdirSync(path.dirname(dir), { recursive: true });
+  const file = `${dir}.lock`;
+  for (;;) {
+    try {
+      fs.writeFileSync(file, String(process.pid), { flag: "wx" }); // fails if it exists
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      const pid = Number(fs.readFileSync(file, "utf8"));
+      if (pid && pid !== process.pid && isAlive(pid)) throw new DbBusyError(dir, pid);
+      fs.rmSync(file, { force: true }); // stale: its process is gone
+    }
+  }
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    if (fs.existsSync(file) && fs.readFileSync(file, "utf8") === String(process.pid)) fs.rmSync(file, { force: true });
+  };
+  process.once("exit", release); // a crash or process.exit still frees it (a hard kill leaves a stale lock, taken over next time)
+  return release;
+}
+
+function isAlive(pid: number) {
+  try {
+    process.kill(pid, 0); // signal 0: only checks that the process exists
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM"; // exists, but not ours
+  }
 }

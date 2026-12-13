@@ -111,7 +111,18 @@ describe("saving (fenced)", () => {
     await expect(saveCheckpoint(db, a, { step: 3 }, [{ type: "step", data: { by: "A" } }])).rejects.toBeInstanceOf(LeaseLostError);
 
     expect((await getRun(db, run.id))!.step).toBe(4); //               B's work is intact
-    expect((await listEvents(db, run.id)).map((e) => e.data)).toEqual([{ by: "B" }]); // A's events were dropped
+    expect((await listEvents(db, run.id)).map((e) => [e.type, e.data])).toEqual([
+      ["run_claimed", { step: 0, owner: "A", attempt: 1 }], // both claims are on the timeline...
+      ["run_claimed", { step: 0, owner: "B", attempt: 2 }],
+      ["step", { by: "B" }], //                                ...but only B's work: A's events were dropped
+    ]);
+  });
+
+  it("a refused claim writes no event", async () => {
+    const run = await createRun(db, NEW_RUN);
+    await claimLease(db, run.id, "A");
+    expect(await claimLease(db, run.id, "B")).toBeNull();
+    expect((await listEvents(db, run.id)).map((e) => e.type)).toEqual(["run_claimed"]);
   });
 
   it("a runner can't save twice from the same loaded copy", async () => {
@@ -171,8 +182,7 @@ describe("events", () => {
   it("are saved with emails and phone numbers masked", async () => {
     const run = (await claimLease(db, (await createRun(db, NEW_RUN)).id, "A"))!;
     await saveCheckpoint(db, run, { step: 1 }, [{ type: "tool_call", data: { to: "priya.raman@tidewell.example", phone: "+91 98765 43210" } }]);
-    const [event] = await listEvents(db, run.id);
-    expect(event.type).toBe("tool_call");
+    const event = (await listEvents(db, run.id)).find((e) => e.type === "tool_call")!;
     expect(JSON.stringify(event.data)).not.toContain("priya.raman@");
     expect(event.data).toEqual({ to: "p***@tidewell.example", phone: "[phone]" });
   });

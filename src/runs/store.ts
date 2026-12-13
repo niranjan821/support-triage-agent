@@ -143,19 +143,27 @@ export async function claimLease(
   seconds = LEASE_SECONDS,
   maxAttempts = MAX_ATTEMPTS,
 ): Promise<Run | null> {
+  // The run_claimed event is written by the same statement (a data-modifying CTE), so it
+  // exists exactly when the claim does: the timeline shows every runner that picked the run up.
   const [row] = await db.query<RunRow>(
-    `update runs
-     set lease_owner = $2,
-         lease_until = now() + make_interval(secs => $3),
-         status = 'running',
-         attempts = attempts + 1,
-         version = version + 1,
-         updated_at = now()
-     where id = $1
-       and status in ('queued', 'running')
-       and (lease_until is null or lease_until < now())
-       and attempts < $4
-     returning *`,
+    `with claimed as (
+       update runs
+       set lease_owner = $2,
+           lease_until = now() + make_interval(secs => $3),
+           status = 'running',
+           attempts = attempts + 1,
+           version = version + 1,
+           updated_at = now()
+       where id = $1
+         and status in ('queued', 'running')
+         and (lease_until is null or lease_until < now())
+         and attempts < $4
+       returning *
+     ), event as (
+       insert into run_events (run_id, type, data)
+       select id, 'run_claimed', jsonb_build_object('step', step, 'owner', lease_owner, 'attempt', attempts) from claimed
+     )
+     select * from claimed`,
     [runId, owner, seconds, maxAttempts],
   );
   return row ? toRun(row) : null;
