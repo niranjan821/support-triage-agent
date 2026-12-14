@@ -12,7 +12,7 @@ AI agent that triages support cases for Ledgerly, a fictional invoicing SaaS. It
 - `src/runs/`: saved runs (pausable, resumable): the agent loop `advanceRun`, approvals and `decide()`, expiry and the `sweep`, retry limit, status rules, leases and fenced saves. Design: `docs/design/pausable-runs.md`
 - `src/cli.ts`, `src/cli/`: command line; each command takes a `CliContext` (db, output, connect) so tests run it with fakes. Demo: `docs/demo.md`
 - `tests/fakes.ts`: fake model and tools for testing the loop without an API key
-- `evals/`: scenario evals (code checks plus an LLM judge); CI fails below an 85% pass rate
+- `evals/`: scenario evals (code checks plus an LLM judge), each driven through real pauses (`evals/pause.ts`: reopen everything, then approve, reject or expire per the case's `decide` rule); CI fails below an 85% pass rate
 
 ## Commands
 

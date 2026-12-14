@@ -280,10 +280,12 @@ describe("PGlite on disk: one process at a time", () => {
 
       // A lock left by a process that's gone: taken over, and released on close.
       fs.writeFileSync(`${dir}.lock`, "999999");
+      const exitHooks = process.listenerCount("exit");
       const first = await openDb({ engine: "pglite", dir });
       expect(fs.readFileSync(`${dir}.lock`, "utf8")).toBe(String(process.pid));
       await first.close();
       expect(fs.existsSync(`${dir}.lock`)).toBe(false);
+      expect(process.listenerCount("exit")).toBe(exitHooks); // no hook left behind per open (the evals reopen it a lot)
     } finally {
       fs.rmSync(path.dirname(dir), { recursive: true, force: true });
     }

@@ -282,7 +282,7 @@ A fake model and fake CRM, so no API key is needed:
 - a run that keeps failing is retried, then given up after 3 attempts with its last error; a pause resets the count
 - mixed set: one approved, one rejected with a reason
 - CLI commands against PGlite with the fakes: listing, approve/reject (including too late, already decided, and a worker winning the claim), `--detach`, settings validation, the worker stopping cleanly, the PGlite lock
-- the existing evals still pass, plus a new eval that pauses and resumes
+- evals with the real model (`evals/pause.ts`): every case runs through real pauses, closing and reopening the database, MCP connection and model client before each decision, with a hard check that it resumed (`run_paused`, `run_resumed`, one more `run_claimed` than pauses). Each case's `decide` rule approves, rejects with a reason, or lets an approval expire. Two cases test those answers: `reject-with-reason` and `approval-expires`. For every refused write, hard checks confirm it was never asked for again and never reached the CRM. The judge sees each action's approval status.
 
 ## Build order
 
@@ -293,7 +293,7 @@ A fake model and fake CRM, so no API key is needed:
 5. ✅ Idempotency keys in the MCP write tools; interrupted writes are retried with the same key (tools that opt in)
 6. ✅ Expiry, settings and sweep; retry limit (migration 003); the CRM deletes idempotency keys after 8 days
 7. ✅ CLI commands (`runs`, `show`, `approve`, `reject`, `settings`, `sweep`, `worker`, `triage --detach`), `run_claimed` events, PGlite lock, `docs/demo.md`
-8. Pause/resume eval
+8. ✅ Pause/resume eval: all cases through real pauses, plus `reject-with-reason` and `approval-expires`
 
 ## Open questions
 

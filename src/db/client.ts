@@ -123,9 +123,10 @@ function lockDir(dir: string): () => void {
   const release = () => {
     if (released) return;
     released = true;
+    process.off("exit", release); // closed normally: the exit hook isn't needed (and would pile up over reopens)
     if (fs.existsSync(file) && fs.readFileSync(file, "utf8") === String(process.pid)) fs.rmSync(file, { force: true });
   };
-  process.once("exit", release); // a crash or process.exit still frees it (a hard kill leaves a stale lock, taken over next time)
+  process.on("exit", release); // a crash or process.exit still frees it (a hard kill leaves a stale lock, taken over next time)
   return release;
 }
 
