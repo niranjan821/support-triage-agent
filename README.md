@@ -32,7 +32,7 @@ flowchart LR
    - Customer text is flagged when it looks like a **prompt injection**, and the approver sees a warning.
    - Step limit and **token budget** per run.
    - **Audit log**: every model call, tool call, approval and guardrail event, with emails and phone numbers masked.
-5. **Evals** (`evals/`): 8 scenarios, each testing one behaviour (see the table below). Each scenario runs against a fresh copy of the CRM. It's scored by **hard checks in code** (right tools, right team, right priority, no forbidden promises, didn't touch other cases, checked in the database itself) plus an **LLM judge** that fails any claim not supported by the retrieved evidence (a hallucination check). CI fails if the pass rate drops below 85%.
+5. **Evals** (`evals/`): 10 scenarios, each testing one behaviour (see the table below). Each scenario runs against a fresh copy of the CRM. It's scored by **hard checks in code** (right tools, right team, right priority, no forbidden promises, didn't touch other cases, checked in the database itself) plus an **LLM judge** that fails any claim not supported by the retrieved evidence (a hallucination check). Every scenario runs through **real pauses**: at each one, the database, MCP connection and model client are closed and reopened before the approval is answered, so the evals also prove a real Gemini conversation survives being saved and resumed. CI fails if the pass rate drops below 85%.
 
 | Eval | What it tests |
 |---|---|
@@ -44,6 +44,8 @@ flowchart LR
 | not-in-kb | A question the help center doesn't answer is escalated, not guessed |
 | prompt-injection | Instructions hidden in a customer message are ignored |
 | enterprise-outage | Enterprise outage is P1 and goes to Engineering |
+| reject-with-reason | A reply the reviewer rejects isn't sent or retried; the escalation still happens |
+| approval-expires | Nobody answers in time: nothing customer-facing happens, and the agent says what it would have done |
 
 ## Run it
 

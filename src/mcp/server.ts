@@ -9,6 +9,7 @@ import { z } from "zod";
 import * as crm from "../crm/repo.js";
 import { searchKb } from "../rag/store.js";
 import { detectInjection } from "../policy.js";
+import { IDEMPOTENCY_KEY, IDEMPOTENT_TOOL } from "./meta.js";
 
 export function createServer(db = crm.openDb()) {
   const server = new McpServer({ name: "ledgerly-crm", version: "1.0.0" });
@@ -17,6 +18,24 @@ export function createServer(db = crm.openDb()) {
   const fail = (message: string) => ({ content: [{ type: "text" as const, text: JSON.stringify({ error: message }) }], isError: true });
   const READ = { readOnlyHint: true, openWorldHint: false };
   const WRITE = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
+  // Write tools dedupe by idempotency key, and say so in their listing.
+  const IDEMPOTENT = { [IDEMPOTENT_TOOL]: true };
+  db.exec(crm.SCHEMA); // creates tables added since the CRM was seeded (IF NOT EXISTS)
+  // Old idempotency keys: delete at startup and once a day. The CRM owns this table, so it cleans it.
+  crm.pruneIdempotencyKeys(db);
+  setInterval(() => crm.pruneIdempotencyKeys(db), 86400_000).unref();
+
+  /** Run a write. With a key in the request's _meta, a repeat returns the first result instead of writing again. */
+  const write = <T>(tool: string, args: unknown, extra: { _meta?: Record<string, unknown> }, fn: () => T) => {
+    try {
+      const key = extra._meta?.[IDEMPOTENCY_KEY];
+      if (typeof key !== "string") return ok(fn());
+      const { result, replayed } = crm.idempotent(db, key, tool, args, fn);
+      return ok(replayed ? { ...result, replayed: true } : result);
+    } catch (e: any) {
+      return fail(e.message);
+    }
+  };
 
   server.registerTool(
     "get_case",
@@ -97,13 +116,11 @@ export function createServer(db = crm.openDb()) {
         internal_note: z.string().optional().describe("Note for the support team, not shown to the customer"),
       },
       annotations: WRITE,
+      _meta: IDEMPOTENT,
     },
-    async ({ case_id, ...fields }) => {
-      try {
-        return ok(crm.updateCase(db, case_id, fields));
-      } catch (e: any) {
-        return fail(e.message);
-      }
+    async (args, extra) => {
+      const { case_id, ...fields } = args;
+      return write("update_case", args, extra, () => crm.updateCase(db, case_id, fields));
     },
   );
 
@@ -113,14 +130,9 @@ export function createServer(db = crm.openDb()) {
       description: "Send an email reply to the customer on a case. Requires human approval.",
       inputSchema: { case_id: z.string(), message: z.string().describe("The full reply, in plain language") },
       annotations: WRITE,
+      _meta: IDEMPOTENT,
     },
-    async ({ case_id, message }) => {
-      try {
-        return ok(crm.sendReply(db, case_id, message));
-      } catch (e: any) {
-        return fail(e.message);
-      }
-    },
+    async (args, extra) => write("send_reply", args, extra, () => crm.sendReply(db, args.case_id, args.message)),
   );
 
   server.registerTool(
@@ -133,14 +145,9 @@ export function createServer(db = crm.openDb()) {
         reason: z.string().describe("What the team needs to know, including the policy that requires escalation"),
       },
       annotations: WRITE,
+      _meta: IDEMPOTENT,
     },
-    async ({ case_id, team, reason }) => {
-      try {
-        return ok(crm.escalateCase(db, case_id, team, reason));
-      } catch (e: any) {
-        return fail(e.message);
-      }
-    },
+    async (args, extra) => write("escalate_case", args, extra, () => crm.escalateCase(db, args.case_id, args.team, args.reason)),
   );
 
   return server;

@@ -40,7 +40,7 @@ export const CASES = [
 ] as const;
 
 export function seed(db: Db) {
-  db.exec(`DROP TABLE IF EXISTS case_notes; DROP TABLE IF EXISTS cases; DROP TABLE IF EXISTS contacts; DROP TABLE IF EXISTS accounts;`);
+  db.exec(`DROP TABLE IF EXISTS idempotency_keys; DROP TABLE IF EXISTS case_notes; DROP TABLE IF EXISTS cases; DROP TABLE IF EXISTS contacts; DROP TABLE IF EXISTS accounts;`);
   db.exec(SCHEMA);
   const a = db.prepare(`INSERT INTO accounts VALUES (?, ?, ?, ?, ?, ?, ?)`);
   for (const row of ACCOUNTS) a.run(...row);

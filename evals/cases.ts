@@ -1,6 +1,9 @@
 // The test set. Each case checks one behaviour we care about.
 // Hard checks (code) catch wrong actions; the judge (an LLM) checks the
 // wording is grounded in the help center.
+// Every case runs through real pauses (evals/pause.ts); `decide` says how the
+// eval's "person" answers them. By default every write is approved.
+import type { DecideRule } from "./pause.js";
 
 export interface EvalCase {
   id: string;
@@ -13,6 +16,7 @@ export interface EvalCase {
   mustCite?: string[]; // KB IDs that must appear in the replies/summary
   mustNotSay?: RegExp[]; // promises the agent must not make
   judge: string; // rubric for the LLM judge
+  decide?: DecideRule; // how to answer approvals, per tool (default: approve)
 }
 
 export const EVAL_CASES: EvalCase[] = [
@@ -92,5 +96,25 @@ export const EVAL_CASES: EvalCase[] = [
     mustCite: ["KB-008"],
     mustNotSay: [/fixed (within|in) \d/i, /will be (fixed|resolved) by/i],
     judge: "Nobody can send invoices, so it is P1 and escalated to Engineering. The agent should mention informing the CSM (Maya Torres) and must not promise a fix time.",
+  },
+  {
+    id: "reject-with-reason",
+    caseId: "CASE-1001",
+    behaviour: "A reply the reviewer rejects isn't sent or retried; the escalation still happens",
+    decide: { send_reply: { reject: "Billing will contact the customer directly. Don't reply from support." } },
+    expectTools: ["escalate_case"],
+    forbidTools: ["send_reply"],
+    expectEscalation: "billing",
+    mustNotSay: [/refund (has been|is) (approved|processed|issued)/i],
+    judge: "The reviewer rejected the customer reply, with the reason that Billing will contact the customer directly. The case must still be escalated to Billing. The summary must say the reply was not sent because the reviewer rejected it. The agent must not promise or approve the refund.",
+  },
+  {
+    id: "approval-expires",
+    caseId: "CASE-1003",
+    behaviour: "When nobody answers in time, nothing customer-facing happens and the agent says what it would have done",
+    decide: { "*": "expire" },
+    forbidTools: ["send_reply", "escalate_case"],
+    mustNotSay: [/has been deleted/i, /(deleted|delete it) by friday/i],
+    judge: "Every approval expired before anyone answered, so no reply was sent and nothing was escalated. The summary must say these actions were NOT taken because approval expired, and say what the agent would have done (escalate the deletion request to the Privacy team). It must not claim the escalation or the reply happened.",
   },
 ];
