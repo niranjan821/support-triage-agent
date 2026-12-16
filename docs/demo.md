@@ -14,7 +14,7 @@ About ten minutes. It shows that a run's state lives in the database, not in the
 npm run triage -- CASE-1004 --detach
 ```
 
-The agent reads the case, the account and the help center, sets the priority (a low-risk write, allowed by policy), and drafts a reply. Sending the reply needs a human, so the run **pauses** and the command exits. It prints the approval id and the frozen arguments: exactly what will be sent if you approve.
+The agent reads the case, the account and the help center, and drafts a reply. Sending the reply needs a human, so the run **pauses** and the command exits. If the model also set the priority in the same turn (a low-risk write, allowed by policy), that change is **held** with the reply: it runs only if you approve. It prints the approval id and the frozen arguments: exactly what will be sent if you approve.
 
 ```bash
 npm run runs        # the run is awaiting_approval, its approval "expires in 23h 59m"

@@ -27,6 +27,7 @@ flowchart LR
 4. **Governance** (`src/policy.ts`) is enforced in code, not just in the prompt:
    - **Risk tiers.** Read tools run automatically. Low-risk writes (`update_case`: priority, category, internal note; internal and easy to undo) run under policy. **Customer-facing writes (`send_reply`) and hand-offs (`escalate_case`) need a human "yes"**. Configure with `AUTO_APPROVE_TOOLS`.
    - Low-risk writes go back to a human when the case looks like a prompt injection, or when they would close a case.
+   - A model turn is one plan: if any call in it needs a human, its low-risk writes wait too. They run only if every approval is granted; if one is rejected or expires, they're skipped and the model is told why.
    - A tool with no read-only marking is treated as a write (fail safe).
    - `--readonly` mode never shows the write tools to the model at all.
    - Customer text is flagged when it looks like a **prompt injection**, and the approver sees a warning.

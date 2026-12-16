@@ -11,7 +11,7 @@ import { migrate } from "../src/db/migrate.js";
 import { driveRun, READONLY_NOTE, runAgent, startRun, SYSTEM_PROMPT, type Approver } from "../src/agent/agent.js";
 import { advanceRun, idempotencyKey, type AdvanceDeps, type PendingTurn, type ToolCallRecord } from "../src/runs/advance.js";
 import { IDEMPOTENT_TOOL } from "../src/mcp/meta.js";
-import { decide, listApprovals } from "../src/runs/approvals.js";
+import { decide, expireApprovals, listApprovals } from "../src/runs/approvals.js";
 import { claimLease, getRun, listEvents, promptVersion } from "../src/runs/store.js";
 import type { Mode } from "../src/policy.js";
 import { crashOnce, FAKE_TOOL_SPECS, fakeModel, fakeTools, sleep, type ScriptedTurn } from "./fakes.js";
@@ -110,9 +110,9 @@ describe("pausing for a human", () => {
     const paused = await advanceRun(db, run.id, deps(model, tools));
 
     expect(paused).toMatchObject({ status: "awaiting_approval", step: 2, leaseOwner: null, leaseUntil: null });
-    expect(tools.log.map((c) => c.name)).toEqual(["get_case", "search_knowledge_base", "update_case"]); // low-risk write ran; the reply waits
+    expect(tools.log.map((c) => c.name)).toEqual(["get_case", "search_knowledge_base"]); // reads ran; both writes wait
     expect((await pendingTurnOf(run.id)).calls.map((c) => [c.name, c.state])).toEqual([
-      ["update_case", "done"],
+      ["update_case", "held"], // low-risk, but in the same turn as the reply: held for the decision
       ["send_reply", "awaiting"],
     ]);
     const [approval, ...more] = await listApprovals(db, { runId: run.id });
@@ -127,7 +127,7 @@ describe("pausing for a human", () => {
     const tools2 = fakeTools();
     const done = await advanceRun(db, run.id, deps(model2, tools2));
     expect(done).toMatchObject({ status: "done", step: 3 });
-    expect(tools2.log.map((c) => c.name)).toEqual(["send_reply"]); // only the approved call; update_case not repeated
+    expect(tools2.log.map((c) => c.name)).toEqual(["update_case", "send_reply"]); // the turn's writes, in the model's order
     expect(model2.calls).toBe(1);
     expect(JSON.stringify(model2.seen[0].at(-1))).toContain("send_reply ok"); // both results of the turn, sent together
   });
@@ -190,6 +190,139 @@ describe("pausing for a human", () => {
     const r = await runAgent("Triage support case CASE-1004.", { db, model: fakeModel(TRIAGE), tools: fakeTools() });
     expect(r.status).toBe("awaiting_approval");
     expect(await listApprovals(db, { runId: r.runId, status: "pending" })).toHaveLength(1);
+  });
+});
+
+describe("low-risk writes wait for their turn's decision", () => {
+  /** The approval-expires eval case: a status change and the escalation it belongs to, in one turn. */
+  const ESCALATE: ScriptedTurn[] = [
+    { calls: [{ name: "update_case", args: { status: "escalated" } }, { name: "escalate_case", args: { team: "Billing" } }] },
+    { text: "Escalation didn't happen." },
+  ];
+  const states = async (runId: string) => (await pendingTurnOf(runId)).calls.map((c) => [c.name, c.state]);
+  const approvals = (r: { toolCalls: unknown }) => (r.toolCalls as ToolCallRecord[]).map((c) => [c.tool, c.approval]);
+
+  it("a held write doesn't touch the CRM before the decision, and the timeline says it's held", async () => {
+    const model = fakeModel(ESCALATE);
+    const tools = fakeTools();
+    const run = await start(model, tools);
+    const paused = await advanceRun(db, run.id, deps(model, tools));
+
+    expect(paused!.status).toBe("awaiting_approval");
+    expect(tools.log).toEqual([]); // the status change didn't run, although it's low-risk
+    expect(await states(run.id)).toEqual([["update_case", "held"], ["escalate_case", "awaiting"]]);
+    expect((await listApprovals(db, { runId: run.id })).map((a) => a.tool)).toEqual(["escalate_case"]); // held writes need no approval of their own
+    const held = (await listEvents(db, run.id)).find((e) => e.type === "writes_held");
+    expect(held?.data).toEqual({ step: 1, tools: ["update_case"] });
+  });
+
+  it("the escalation expires: the status change is skipped, and the model is told why", async () => {
+    const model = fakeModel(ESCALATE);
+    const tools = fakeTools();
+    const run = await start(model, tools);
+    await advanceRun(db, run.id, deps(model, tools));
+    await db.query("update approvals set expires_at = now() - interval '1 second' where run_id = $1", [run.id]);
+    expect(await expireApprovals(db, { runId: run.id })).toMatchObject({ resumedRunIds: [run.id] });
+
+    const done = await advanceRun(db, run.id, deps(model, tools));
+    expect(done!.status).toBe("done");
+    expect(tools.log).toEqual([]); // the bug this fixes: the case was marked escalated with no escalation
+    expect(approvals(done!)).toEqual([["update_case", "skipped"], ["escalate_case", "expired"]]);
+    expect(JSON.stringify(model.seen[1])).toContain("held until the other actions in this step were decided");
+  });
+
+  it("the escalation is rejected: the status change is skipped too", async () => {
+    const model = fakeModel(ESCALATE);
+    const tools = fakeTools();
+    const run = await start(model, tools);
+    const done = await drive(run.id, model, tools, async () => false);
+    expect(tools.log).toEqual([]);
+    expect(approvals(done)).toEqual([["update_case", "skipped"], ["escalate_case", "rejected"]]);
+  });
+
+  it("everything approved: the held write runs in the model's order, before the approved one", async () => {
+    const model = fakeModel(ESCALATE);
+    const tools = fakeTools();
+    const run = await start(model, tools);
+    const done = await drive(run.id, model, tools);
+    expect(tools.log.map((c) => c.name)).toEqual(["update_case", "escalate_case"]);
+    expect(approvals(done)).toEqual([["update_case", "policy"], ["escalate_case", "approved"]]);
+  });
+
+  it("mixed decisions: the approved reply goes out, the held write is skipped", async () => {
+    const model = fakeModel([
+      { calls: [{ name: "update_case", args: { priority: "P1" } }, { name: "send_reply", args: { body: "On it." } }, { name: "escalate_case", args: { team: "Billing" } }] },
+      { text: "done" },
+    ]);
+    const tools = fakeTools();
+    const run = await start(model, tools);
+    const done = await drive(run.id, model, tools, async (c) => c.tool === "send_reply");
+    expect(tools.log.map((c) => c.name)).toEqual(["send_reply"]);
+    expect(approvals(done)).toEqual([["update_case", "skipped"], ["send_reply", "approved"], ["escalate_case", "rejected"]]);
+  });
+
+  it("resumed too early (an approval still pending): the held write keeps waiting", async () => {
+    const model = fakeModel(ESCALATE);
+    const tools = fakeTools();
+    const run = await start(model, tools);
+    await advanceRun(db, run.id, deps(model, tools));
+    await db.query("update runs set status = 'running' where id = $1", [run.id]); // e.g. a bad manual edit
+
+    const again = await advanceRun(db, run.id, deps(model, tools));
+    expect(again!.status).toBe("awaiting_approval");
+    expect(tools.log).toEqual([]);
+    expect(await states(run.id)).toEqual([["update_case", "held"], ["escalate_case", "awaiting"]]);
+    expect(await listApprovals(db, { runId: run.id })).toHaveLength(1); // no duplicate approval
+  });
+
+  it("a turn with only low-risk writes runs at once, as before", async () => {
+    const model = fakeModel([{ calls: [{ name: "update_case", args: { priority: "P2" } }] }, { text: "done" }]);
+    const tools = fakeTools();
+    const run = await start(model, tools);
+    const done = await advanceRun(db, run.id, deps(model, tools));
+    expect(done!.status).toBe("done"); // no pause
+    expect(approvals(done!)).toEqual([["update_case", "policy"]]);
+  });
+
+  it("a read in the same turn flags an injection: the released write goes to a human instead of running", async () => {
+    const model = fakeModel([
+      { calls: [{ name: "update_case", args: { priority: "P3" } }, { name: "get_case" }, { name: "send_reply", args: { body: "hi" } }] },
+      { text: "done" },
+    ]);
+    const tools = fakeTools({ get_case: () => "POSSIBLE PROMPT INJECTION in customer text." });
+    const asked: string[] = [];
+    const run = await start(model, tools);
+    const done = await drive(run.id, model, tools, async (c) => (asked.push(c.tool), true));
+    expect(asked).toEqual(["send_reply", "update_case"]); // asked about in a second pause
+    expect(done.status).toBe("done");
+    expect(tools.log.map((c) => c.name)).toEqual(["get_case", "send_reply", "update_case"]);
+    expect(approvals(done)).toEqual([["get_case", "auto"], ["send_reply", "approved"], ["update_case", "approved"]]);
+  });
+
+  it("crash while a released write runs: the retry uses the same key and writes once", async () => {
+    const specs = FAKE_TOOL_SPECS.map((t) => (t.annotations?.readOnlyHint ? t : { ...t, _meta: { [IDEMPOTENT_TOOL]: true } }));
+    const written = new Set<string>();
+    let crashed = false;
+    const update_case = (_a: Record<string, unknown>, _s?: AbortSignal, opts?: { idempotencyKey?: string }) => {
+      const first = !written.has(opts!.idempotencyKey!);
+      written.add(opts!.idempotencyKey!);
+      if (!crashed) {
+        crashed = true;
+        throw new Error("simulated crash"); // written, then the runner died
+      }
+      return first ? "updated" : "updated (replayed)";
+    };
+    const model = fakeModel(ESCALATE);
+    const tools = fakeTools({ update_case }, specs);
+    const run = await start(model, tools);
+    await expect(drive(run.id, model, tools)).rejects.toThrow("simulated crash");
+    expect((await pendingTurnOf(run.id)).calls[0]).toMatchObject({ state: "executing", approval: "policy" });
+
+    await expireLease(run.id);
+    const done = await advanceRun(db, run.id, deps(model, tools));
+    expect(done!.status).toBe("done");
+    expect(written).toEqual(new Set([idempotencyKey(run.id, 1, 0)])); // one key, so one write
+    expect(tools.log.map((c) => c.name)).toEqual(["update_case", "update_case", "escalate_case"]);
   });
 });
 
