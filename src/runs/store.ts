@@ -335,8 +335,19 @@ export async function appendEvents(tx: Queryable, runId: string, events: RunEven
   }
 }
 
-export async function listEvents(db: Queryable, runId: string): Promise<(RunEvent & { ts: Date })[]> {
-  return db.query("select type, data, ts from run_events where run_id = $1 order by id", [runId]);
+/** A saved event. `id` is the run_events row id: increasing, and what the live stream uses as its event id. */
+export interface StoredEvent extends RunEvent {
+  id: number;
+  ts: Date;
+}
+
+export async function listEvents(db: Queryable, runId: string): Promise<StoredEvent[]> {
+  // bigserial comes back as a string from pg; ids stay far below 2^53, so a number is safe.
+  const rows = await db.query<{ id: string | number; type: string; data: Record<string, unknown>; ts: Date }>(
+    "select id, type, data, ts from run_events where run_id = $1 order by id",
+    [runId],
+  );
+  return rows.map((r) => ({ ...r, id: Number(r.id) }));
 }
 
 export const isFinal = (run: Run) => FINAL_STATUSES.has(run.status);

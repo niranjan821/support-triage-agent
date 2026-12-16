@@ -11,6 +11,7 @@ AI agent that triages support cases for Ledgerly, a fictional invoicing SaaS. It
 - `db/migrations/`: numbered plain SQL files, applied in order
 - `src/runs/`: saved runs (pausable, resumable): the agent loop `advanceRun`, approvals and `decide()`, expiry and the `sweep`, retry limit, status rules, leases and fenced saves. Design: `docs/design/pausable-runs.md`
 - `src/cli.ts`, `src/cli/`: command line; each command takes a `CliContext` (db, output, connect) so tests run it with fakes. Demo: `docs/demo.md`
+- `src/server/`: HTTP API (Hono) over the same functions as the CLI; `createApp({ db })` builds it without a port, so tests use `app.request()`. `views.ts` keeps the model conversation and prompt out of responses. Design: `docs/design/web-ui.md`
 - `tests/fakes.ts`: fake model and tools for testing the loop without an API key
 - `evals/`: scenario evals (code checks plus an LLM judge), each driven through real pauses (`evals/pause.ts`: reopen everything, then approve, reject or expire per the case's `decide` rule); CI fails below an 85% pass rate
 
@@ -27,6 +28,7 @@ npm run runs                  # runs + approvals waiting; npm run show -- run_x 
 npm run approve -- apr_x      # npm run reject -- apr_x --reason "..."
 npm run settings -- approval-expiry 2m
 npm run worker                # sweep + advance until Ctrl+C (npm run sweep: one pass)
+npm run serve                 # API server on PORT (default 8787)
 npm run mcp                   # run the MCP server alone
 npm run eval                  # npm run eval -- --only <name>
 npm test                      # unit tests, no API key needed

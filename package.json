@@ -15,6 +15,7 @@
     "settings": "tsx --no-warnings src/cli.ts settings",
     "sweep": "tsx --no-warnings src/cli.ts sweep",
     "worker": "tsx --no-warnings src/cli.ts worker",
+    "serve": "tsx --no-warnings src/server/main.ts",
     "mcp": "tsx --no-warnings src/mcp/server.ts",
     "eval": "tsx --no-warnings evals/run.ts",
     "test": "vitest run",
@@ -25,8 +26,10 @@
   "dependencies": {
     "@electric-sql/pglite": "^0.6.3",
     "@google/genai": "^3.6.1",
+    "@hono/node-server": "^2.1.13",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "dotenv": "^18.0.10",
+    "hono": "^5.0.3",
     "pg": "^8.23.1",
     "zod": "^4.6.7"
   },
