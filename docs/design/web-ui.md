@@ -1,0 +1,117 @@
+# Design: web interface
+
+**Status:** approved, not built yet · **Date:** 2026-12-16
+
+## Problem
+
+Everything the agent does is visible only in a terminal: `npm run runs`, `show`, `approve`. That works for a developer, but not for the people the product is for (a support lead approving replies), and not for a demo. The interesting parts of this project (a run that pauses for a person, survives a restart and resumes; tools lighting up as the agent works) are hard to see in text.
+
+## Goal
+
+One page, from the sketch in `dashboard-rough-sketch.png`:
+
+- **Approvals panel** (left): what's waiting for a decision, with the frozen arguments, approve / reject with a reason, and the approval-expiry setting.
+- **Architecture canvas** (centre): the system's parts as draggable nodes. As a run works, the edge it's using lights up.
+- **Chat** (right): start a run ("Triage CASE-1004" or a question) and watch it work: thinking, tool calls, pauses, answer.
+- **Run drawer**: click any run to see its timeline, approvals and tool calls (what `npm run show` prints today).
+
+It must look like a product a strong team would ship, not a tutorial dashboard.
+
+Out of scope: sign-in (see decision 8), conversations with memory, editing CRM data from the UI, mobile layout.
+
+## Decisions
+
+| # | Decision | Chosen | Why |
+|---|---|---|---|
+| 1 | App shape | **API server ([Hono](https://hono.dev)) + React app built with Vite**, served by the same server: one container, one Cloud Run service | The agent needs a long-lived Node process (MCP server over stdio, open DB connections, live streams). A plain server fits that; Next.js route handlers are built around short requests and server rendering, which a logged-in tool doesn't need. |
+| 2 | API | **Thin JSON layer over the functions the CLI already uses** (`listRuns`, `getRun`, `listEvents`, `listApprovals`, `decide`, `expireApprovals`, settings, `startRun`) | The rules live in one place. The CLI and the UI can't drift apart. |
+| 3 | Live updates | **Server-Sent Events**, fed by **reading `run_events` for anything new about every 500ms, once per server** (not once per browser) | The browser only receives; actions are ordinary POSTs. SSE reconnects by itself and `Last-Event-ID` resumes exactly where it stopped. Reading the table works on PGlite and on Neon's pooled connection, and sees events written by *any* process (the worker, another instance). `LISTEN/NOTIFY` would be instant but needs a held-open direct connection: a later improvement. This also covers the "Live event stream" task. |
+| 4 | Who runs the agent | **The server**, with the existing `localScheduler`: starting a run or deciding schedules an advance in the background. The server also runs the worker loop (sweep + expiry) | Same path as the CLI. On Cloud Run only `scheduleAdvance` changes (Cloud Tasks) and the sweep moves to Cloud Scheduler: already planned in the deploy task. |
+| 5 | Canvas | **[React Flow](https://reactflow.dev)** | Dragging, zoom, edge routing and custom nodes for free. A hand-drawn SVG would mean rebuilding all of that. |
+| 6 | Chat | **A run feed, not a conversation.** Each message starts a run; the panel streams it. A pause shows an inline card that links to the approval | That's how `npm run chat` already works (each question is its own run). Conversations with memory are a bigger change, for later. |
+| 7 | Look | **Tailwind + a few Radix-based components (shadcn/ui)**, dark theme, a deliberate design direction set before building screens | Accessible primitives (dialogs, drawers, menus) without fighting a component library's look. |
+| 8 | Sign-in | **None locally.** The approver's name is kept in the browser and recorded as `decided_by`. **Cloud Run: a shared password or Google IAP**, decided in the deploy task | Locally it's one person. A public deploy must not let anyone approve emails, so the deploy can't skip this. |
+| 9 | Layout | `src/server/` (API) and `web/` (React app), **one `package.json`** | One install, one typecheck. `npm run dev` runs both; `npm run build` builds the static app the server sends. |
+
+## How it works
+
+```
+ browser ──── GET /api/... (JSON) ─────────────▶ ┌──────────── server (Hono) ────────────┐
+         ──── POST /api/runs, /decide ─────────▶ │ routes → same functions as the CLI     │
+         ◀─── GET /api/events (SSE) ──────────── │ event hub: reads run_events every 500ms│
+                                                 │ localScheduler → advanceRun            │──▶ Gemini
+                                                 │ worker loop: expire + sweep            │──▶ MCP server → CRM, help center
+                                                 └──────────────────┬─────────────────────┘
+                                                                    ▼
+                                                       Postgres: runs, approvals, run_events
+```
+
+### API
+
+| Method | Path | Does |
+|---|---|---|
+| GET | `/api/runs?status=&limit=` | Recent runs, newest first |
+| GET | `/api/runs/:id` | The run, its approvals and its timeline (`run_events`) |
+| POST | `/api/runs` `{ task, readonly? }` | Start a run, schedule it, return it (`202`) |
+| GET | `/api/approvals?status=pending` | Expires due approvals first (as `npm run runs` does), then lists them |
+| POST | `/api/approvals/:id/decide` `{ decision, reason?, by }` | `decide()`; if the run resumes, schedule it. Errors map to `404` (not found), `409` (already decided), `410` (expired) |
+| GET/PUT | `/api/settings/approval-expiry` `{ seconds }` | Same limits as the CLI (1 minute to 7 days) |
+| GET | `/api/events` | SSE stream of every new `run_events` row: `id` = the row id, `event` = its type, `data` = `{ runId, ts, ...data }` |
+| GET | `/api/health` | For Cloud Run |
+
+Input is validated with zod (already a dependency). Responses use the same field names as the TypeScript types.
+
+### The event stream
+
+- **One stream for all runs.** The page needs everything anyway: the approvals panel refreshes on `approval_*` events, the canvas lights up on any run, the chat follows its own run. Filtering happens in the browser. Fine at this scale; per-run streams are an easy change later.
+- **The hub** keeps the last id it saw and runs `select ... from run_events where id > $last order by id limit 500` every 500ms, **only while at least one browser is connected.** New rows go to every open stream.
+- **Reconnects:** the browser sends `Last-Event-ID`; that stream first gets the rows it missed from the table, then joins the live feed. Nothing is lost while a laptop sleeps.
+- **A heartbeat comment every 15s**, so proxies and Cloud Run don't close an idle stream.
+- **`bigserial` ids aren't strictly in commit order** across concurrent transactions: a row with a lower id can become visible after a higher one was read. The hub reads with a short overlap (it re-reads the last few ids' window) and the browser ignores ids it has already seen. Worth explaining in an interview.
+
+### What the chat shows
+
+Today `run_events` records `model_call` without the model's text, so the stream can't show "thinking". Step 3 adds the (clipped) text to the `model_call` event. The final answer is on the run (`run_end` triggers a fetch).
+
+### The canvas
+
+Nodes: **Support lead → Agent loop**, then **Gemini**, **MCP server → CRM / Help center**, **Human approval**, **Run state (Postgres)** and **Audit log**. What lights up:
+
+| Event | Lights |
+|---|---|
+| `run_start` | Support lead → Agent loop |
+| `model_call` | Agent loop ↔ Gemini |
+| `tool_call` (read) | Agent loop → MCP server → CRM, or → Help center for `search_knowledge_base` |
+| `tool_call` (write, done) | Agent loop → MCP server → CRM |
+| `approval_requested`, `writes_held`, `run_paused` | Human approval (pulses while waiting) |
+| `approval_decided`, `run_resumed` | Human approval → Agent loop |
+| every event | Run state, and Audit log ticks |
+
+Two changes from the sketch: the Gemini edge is labelled "model call" (Gemini *returns* tool calls, it doesn't receive them), and "every write" becomes "customer-facing writes" (risk tiers). The Run state node is new: pausing is the point of the project.
+
+Node positions can be dragged and are saved in the browser.
+
+## Tests
+
+- **API:** every route, with PGlite in memory and the fake model and tools (same pattern as `tests/cli.test.ts`), using Hono's `app.request()` (no port needed).
+- **Event hub:** new rows reach a stream; `Last-Event-ID` replays what was missed; no query while nobody is connected; duplicates are dropped.
+- **Components:** Vitest + Testing Library for the approvals panel (decide, reject with reason, expired error) and the run drawer.
+- **End to end (step 7):** one Playwright test with the fakes: start a run, see it pause, approve, see it finish.
+
+## Build order
+
+Each step is reviewed before it's committed.
+
+1. API server, read routes, tests
+2. Write routes: start a run, decide, settings; the server's scheduler and worker loop
+3. Event hub and `/api/events` (SSE), model text in `model_call`; tests
+4. Web app shell, design direction, approvals panel
+5. Chat panel and run drawer
+6. Live architecture canvas
+7. Polish, Playwright test, `docs/demo.md` and README screenshots
+
+## Open questions
+
+- **PGlite is one process at a time.** With the server running on local PGlite, the CLI can't open the database at the same time (it gets "database busy"). Fine for the UI demo; the multi-process demo uses Neon.
+- **Per-run streams** if the single stream gets busy.
+- **Sign-in** for the deployed demo (deploy task).
