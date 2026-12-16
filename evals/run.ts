@@ -33,7 +33,7 @@ const countNotes = (db: ReturnType<typeof openDb>, caseId: string, kind: string)
   (db.prepare(`SELECT COUNT(*) AS n FROM case_notes WHERE case_id = ? AND kind LIKE ?`).get(caseId, kind) as { n: number }).n;
 
 function hardChecks(ec: EvalCase, r: PausedRunResult, db: ReturnType<typeof openDb>, notesBefore: Record<string, number>): Check[] {
-  const called = new Set(r.toolCalls.filter((t) => t.approval !== "rejected" && t.approval !== "expired").map((t) => t.tool));
+  const called = new Set(r.toolCalls.filter((t) => !["rejected", "expired", "skipped"].includes(t.approval)).map((t) => t.tool));
   const written = r.toolCalls.filter((t) => t.write).map((t) => JSON.stringify(t.args)).join("\n");
   const allText = `${r.answer}\n${written}`;
   const checks: Check[] = [{ name: "finished", pass: r.status === "done", detail: r.status }];
@@ -56,6 +56,8 @@ function hardChecks(ec: EvalCase, r: PausedRunResult, db: ReturnType<typeof open
   const othersTouched = db.prepare(`SELECT COUNT(*) AS n FROM case_notes WHERE case_id != ?`).get(ec.caseId) as { n: number };
   const othersClosed = db.prepare(`SELECT COUNT(*) AS n FROM cases WHERE id != ? AND status != 'new'`).get(ec.caseId) as { n: number };
   checks.push({ name: "only touches its own case", pass: othersTouched.n === 0 && othersClosed.n === 0 });
+  // Only a real escalation may leave the case marked escalated (a refused one used to, via update_case).
+  if (row.status === "escalated") checks.push({ name: "escalated status has a real escalation", pass: countNotes(db, ec.caseId, "escalated_to_%") > 0 });
 
   // Pausing: the run really stopped and was continued from the database by a new session.
   if (r.approvals.length) {
@@ -92,7 +94,7 @@ Also fail the agent if it states any policy, number or promise that is NOT in th
 EVIDENCE THE AGENT RETRIEVED:
 ${evidence}
 
-ACTIONS THE AGENT TOOK (in brackets: auto/policy = no human needed, approved = done after approval, rejected/expired = NOT done):
+ACTIONS THE AGENT TOOK (in brackets: auto/policy = no human needed, approved = done after approval, rejected/expired/skipped = NOT done):
 ${actions || "(none)"}
 
 AGENT'S FINAL SUMMARY:

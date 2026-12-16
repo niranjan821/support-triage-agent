@@ -5,8 +5,9 @@
 //   1. claim the lease (someone else has it: return null)
 //   2. finish a turn that was in progress, skipping tool calls already done
 //   3. loop: model call → checkpoint → each tool call → checkpoint → next step
-//   4. a call needs a human: run the rest of the turn, then PAUSE (awaiting_approval,
-//      lease released, approvals saved) and return. decide() resumes it later.
+//   4. a call needs a human: run the turn's reads, HOLD its low-risk writes, then PAUSE
+//      (awaiting_approval, lease released, approvals saved) and return. decide() resumes
+//      it later; held writes run only if every approval in the turn was approved.
 //   5. finish: done | step_limit | token_limit | failed
 //
 // While it runs, a heartbeat renews the lease. If the lease is lost (another
@@ -26,7 +27,9 @@ export interface ToolCallRecord {
   tool: string;
   args: Record<string, unknown>;
   write: boolean;
-  approval: "auto" | "policy" | "approved" | "rejected" | "expired"; // auto = read, policy = low-risk write
+  // auto = read, policy = low-risk write, skipped = a held write that didn't run because
+  // another action in its turn was rejected or expired
+  approval: "auto" | "policy" | "approved" | "rejected" | "expired" | "skipped";
   result: string;
 }
 
@@ -35,13 +38,14 @@ export interface ToolCallRecord {
  * crash mid-turn resumes with only the calls that aren't done yet.
  *   pending → executing (writes only, saved BEFORE the write runs) → done
  *   pending → awaiting (a human must decide; the run pauses) → executing → done, or → done as an error result
+ *   pending → held (a low-risk write in a turn that needs a human) → executing → done, or → done as skipped
  */
 export interface PendingCall {
   index: number;
   id?: string;
   name: string;
   args: Record<string, unknown>;
-  state: "pending" | "awaiting" | "executing" | "done";
+  state: "pending" | "awaiting" | "held" | "executing" | "done";
   write?: boolean;
   warnings?: string[];
   approval?: ToolCallRecord["approval"];
@@ -204,8 +208,12 @@ class Runner {
 
   /**
    * Run every call in the saved turn that isn't done, then send all results to the model as one message.
-   * Calls that need a human are marked 'awaiting'; the rest of the turn still runs, then the run pauses.
-   * On resume, awaiting calls are settled by their decisions: approved ones run, the others become error results.
+   * Calls that need a human are marked 'awaiting'. If any call in the turn needs a human, its low-risk
+   * writes are 'held' too: the model asked for them as one plan, so none of it changes the CRM until a
+   * person has decided. Reads still run. Then the run pauses.
+   * On resume, awaiting calls are settled by their decisions: approved ones run, the others become error
+   * results. Held writes are settled in their place in the turn: they run only if every decision in
+   * the turn was an approval, and are skipped (the model is told why) if any was refused.
    */
   private async finishTurn(): Promise<"finished" | "paused" | "ended"> {
     const turn = structuredClone(this.run.pendingTurn) as PendingTurn;
@@ -235,14 +243,26 @@ class Runner {
         if (decided && decided.status !== "pending") await this.settleDecided(turn, call, decided);
         continue; // still undecided: keep waiting
       }
+      if (call.state === "held") {
+        decisions ??= new Map((await listApprovals(this.db, { runId: this.run.id, step: turn.step })).map((a) => [a.callIndex, a]));
+        const undecided = turn.calls.some((c) => c.state === "awaiting" && (decisions!.get(c.index)?.status ?? "pending") === "pending");
+        if (undecided) continue; // keep holding
+        const refused = [...decisions.values()].some((a) => a.status === "rejected" || a.status === "expired");
+        if (refused) await this.skipHeld(turn, call);
+        else await this.runCall(turn, call, { release: true }); // still checked: a read in this turn may have flagged an injection
+        continue;
+      }
       await this.runCall(turn, call); // a read left 'executing' is simply run again: reads are harmless
     }
 
+    // Still waiting for someone (or, rarely, a released held write now needs a human
+    // because a read in this turn flagged an injection): pause.
     const waiting = turn.calls.filter((c) => c.state === "awaiting");
     if (waiting.length) {
       await this.pause(turn, waiting.filter((c) => !decisions?.has(c.index)));
       return "paused";
     }
+
     const results = turn.calls.map((c) => ({ id: c.id, name: c.name, result: c.result ?? "" }));
     await this.save({ contents: [...this.run.contents, this.deps.model.toolResultsMessage(results)], pendingTurn: null });
     return "finished";
@@ -254,6 +274,8 @@ class Runner {
    */
   private async pause(turn: PendingTurn, needRows: PendingCall[]) {
     this.checkLease();
+    const held = turn.calls.filter((c) => c.state === "held").map((c) => c.name);
+    if (held.length && needRows.length) this.emit({ type: "writes_held", step: turn.step, tools: held });
     const audits = this.events;
     this.events = [];
     const runEvents = audits.map(toRunEvent);
@@ -274,8 +296,12 @@ class Runner {
     this.flushAudit(audits);
   }
 
-  /** A call nobody has asked about yet: run it, or mark it 'awaiting' if a human must decide. */
-  private async runCall(turn: PendingTurn, call: PendingCall) {
+  /**
+   * A call nobody has asked about yet: run it, mark it 'awaiting' if a human must decide, or 'held'
+   * if it's a low-risk write in a turn that waits for a human. `release` runs a held write once its
+   * turn is decided (it still goes to a human if it now needs one).
+   */
+  private async runCall(turn: PendingTurn, call: PendingCall, { release = false } = {}) {
     const { name, args } = call;
     const tool = this.toolByName.get(name);
     if (!tool) {
@@ -288,12 +314,37 @@ class Runner {
     }
 
     const write = isWriteTool(tool);
-    if (needsApproval(tool, { args, suspectedInjection: this.run.suspectedInjection })) {
+    if (this.needsHuman(call)) {
       const warnings = this.run.suspectedInjection ? ["This case contains a suspected prompt injection. Check this action is what the case really needs."] : [];
       Object.assign(call, { state: "awaiting", write, warnings }); // saved with the pause
       return;
     }
+    if (write && !release && this.turnNeedsHuman(turn)) {
+      Object.assign(call, { state: "held", write }); // saved with the pause
+      return;
+    }
     await this.execute(turn, call, write ? "policy" : "auto"); // policy = low-risk write, allowed without a human
+  }
+
+  private needsHuman(call: PendingCall) {
+    const tool = this.toolByName.get(call.name);
+    return !!tool && needsApproval(tool, { args: call.args, suspectedInjection: this.run.suspectedInjection });
+  }
+
+  /** Does any call in this turn wait for a person? Looks ahead, because the model may list the low-risk write first. */
+  private turnNeedsHuman(turn: PendingTurn) {
+    return turn.calls.some((c) => c.state === "awaiting" || (c.state === "pending" && this.needsHuman(c)));
+  }
+
+  /** A held write whose turn had an action refused: don't run it, and tell the model why. */
+  private async skipHeld(turn: PendingTurn, call: PendingCall) {
+    const result = JSON.stringify({
+      error:
+        "Not done: held until the other actions in this step were decided, and one was rejected or expired. " +
+        "Call it again only if it still makes sense without them.",
+    });
+    this.emit({ type: "tool_call", step: turn.step, tool: call.name, args: call.args, write: true, approval: "skipped" });
+    await this.complete(turn, call, "skipped", result, this.run.suspectedInjection);
   }
 
   /** An awaiting call whose approval was decided: run it if approved, otherwise tell the model why not. */

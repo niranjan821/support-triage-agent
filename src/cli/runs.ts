@@ -79,7 +79,7 @@ export async function showCommand(ctx: CliContext, runId: string): Promise<ExitC
 /** Pause, resume and decision events stand out: they are the point of the demo. */
 function eventName(type: string) {
   if (type === "run_claimed") return c.cyan(type);
-  if (["run_paused", "run_resumed","approval_decided", "approval_expired", "approval_requested"].includes(type)) return c.yellow(type);
+  if (["run_paused", "run_resumed","approval_decided", "approval_expired", "approval_requested", "writes_held"].includes(type)) return c.yellow(type);
   if (type === "guardrail") return c.red(type);
   return type;
 }
@@ -96,6 +96,8 @@ function describeEvent(type: string, d: Record<string, unknown>): string {
       return `${d.tool} ${c.dim(String(d.approvalId))}`;
     case "run_paused":
       return c.dim(`waiting for ${d.waitingFor}`);
+    case "writes_held":
+      return `${(d.tools as string[]).join(", ")} ${c.dim("held until the decision")}`;
     case "approval_decided":
       return `${d.tool} ${d.decision} by ${d.by}${d.reason ? `: "${d.reason}"` : ""}`;
     case "approval_expired":

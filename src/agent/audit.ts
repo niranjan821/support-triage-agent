@@ -9,9 +9,10 @@ export const AUDIT_PATH = path.resolve(process.env.AUDIT_PATH ?? "logs/audit.jso
 export type AuditEvent =
   | { type: "run_start"; task: string; model: string; mode: string }
   | { type: "model_call"; step: number; model: string; inputTokens: number; outputTokens: number; ms: number }
-  | { type: "tool_call"; step: number; tool: string; args: unknown; write: boolean; approval: "auto" | "policy" | "approved" | "rejected" | "expired"; approver?: string; ok?: boolean; ms?: number }
+  | { type: "tool_call"; step: number; tool: string; args: unknown; write: boolean; approval: "auto" | "policy" | "approved" | "rejected" | "expired" | "skipped"; approver?: string; ok?: boolean; ms?: number }
   | { type: "approval_requested"; step: number; approvalId: string; tool: string; expiresAt: string }
   | { type: "run_paused"; step: number; waitingFor: number }
+  | { type: "writes_held"; step: number; tools: string[] }
   | { type: "guardrail"; step: number; rule: string; detail: string }
   | { type: "run_end"; status: string; steps: number; totalTokens: number; ms: number };
 

@@ -118,8 +118,8 @@ The old loop becomes a function that **does as much as it can, saves, and return
 
 1. **Claim the lease:** `update runs set lease_owner = $me, lease_until = now() + 60s where id = $id and (lease_until is null or lease_until < now()) and status in ('queued', 'running')`. If no row changed, another worker has it: return.
 2. **Reconnect to MCP** and load the tool list. If a tool in `tools_offered` is missing, end the run as `failed` (fail safe).
-3. **Finish a paused turn first,** if `pending_turn` is set: run the approved calls with their frozen args, turn rejected and expired ones into error results (with the reason), and send the whole turn's results to the model together.
-4. **Loop over steps:** call the model, then save a checkpoint. Run auto-approved calls (reads, and low-risk writes allowed by policy), saving each result. If any call in the turn needs a human:
+3. **Finish a paused turn first,** if `pending_turn` is set: run the approved calls with their frozen args, turn rejected and expired ones into error results (with the reason), settle the held low-risk writes (below), and send the whole turn's results to the model together.
+4. **Loop over steps:** call the model, then save a checkpoint. Run reads, and low-risk writes allowed by policy, saving each result. If any call in the turn needs a human, the turn's low-risk writes are **held** instead of run, and:
    - insert one `approvals` row per call, all with the same `expires_at`
    - save `pending_turn` and set status `awaiting_approval`
    - release the lease and return. The process is now free and can even shut down.
@@ -194,7 +194,12 @@ The reason is optional. The model gets `Rejected by approver: <reason>` or `(no 
 
 **Who asks the human.** `advanceRun` never waits for a person: it pauses. In-process callers (the CLI and the evals, through `runAgent`/`driveRun`) see the pause, ask their approver about each pending approval and record the answers with `decide()`, the same path the approval panel will use. Without an approver, `runAgent` returns the run still `awaiting_approval`.
 
-**Low-risk writes in a paused turn** (allowed by policy) run before the pause, like reads. Each was judged safe on its own.
+**Low-risk writes in a paused turn are held until the decision.** Reads still run before the pause. A low-risk write (`update_case`) in a turn that waits for a person is marked `held` and saved in `pending_turn`, without an approval row of its own. On resume, held writes are settled in their place in the turn:
+
+- every approval in the turn was approved: they run (checked against policy again, in case a read in the turn flagged an injection; if so they go to a person)
+- any was rejected or expired: they're **skipped**, and the model gets *"Not done: held until the other actions in this step were decided, and one was rejected or expired. Call it again only if it still makes sense without them."*
+
+*Why:* the model asks for a turn's calls as one plan. The first version ran low-risk writes before the pause, because each was safe on its own. The step 8 eval showed the cost: in `approval-expires`, `update_case(status: "escalated")` ran, then the escalation it belonged to expired, and the CRM said "escalated" for an escalation that never happened. Holding the writes means nothing in a plan changes the CRM until a person has decided, and if part of the plan is refused, the model re-plans the rest. The `writes_held` event shows held writes in the run timeline. Turn calls gain two states: `pending → held → executing → done`, or `held → done` as `skipped`.
 
 ### Expiry
 
