@@ -10,7 +10,11 @@ import { openDb, type Db } from "../src/db/client.js";
 import { migrate } from "../src/db/migrate.js";
 import { startRun } from "../src/agent/agent.js";
 import { advanceRun } from "../src/runs/advance.js";
-import { createApp, type App } from "../src/server/app.js";
+import { listApprovals } from "../src/runs/approvals.js";
+import { localScheduler } from "../src/runs/schedule.js";
+import { getApprovalExpiry } from "../src/runs/settings.js";
+import { getRun } from "../src/runs/store.js";
+import { createApp, type App, type ServerContext } from "../src/server/app.js";
 import { fakeModel, fakeTools, type ScriptedTurn } from "./fakes.js";
 
 /** Two reads, then a low-risk write and a reply that needs a human, then a summary. */
@@ -22,10 +26,15 @@ const TRIAGE: ScriptedTurn[] = [
 
 let db: Db;
 let app: App;
+let scheduled: string[];
+/** The app with the fakes, and a schedule that only records (tests that need runs to move use a real scheduler). */
+const appWith = (extra: Partial<ServerContext> = {}) =>
+  createApp({ db, deps: { model: fakeModel(TRIAGE), tools: fakeTools() }, schedule: (id) => void scheduled.push(id), ...extra });
 beforeEach(async () => {
   db = await openDb({ engine: "pglite" });
   await migrate(db);
-  app = createApp({ db });
+  scheduled = [];
+  app = appWith();
 });
 afterEach(async () => {
   await db.close();
@@ -118,12 +127,135 @@ describe("read API", () => {
   });
 
   it("an unexpected error is a 500 without details", async () => {
-    const broken = createApp({ db: { ...db, query: () => Promise.reject(new Error("connection refused at 10.0.0.5")) } as Db });
+    const broken = appWith({ db: { ...db, query: () => Promise.reject(new Error("connection refused at 10.0.0.5")) } as Db });
     const spy = vi.spyOn(console, "error").mockImplementation(() => {});
     const res = await broken.request("/api/runs");
     expect(res.status).toBe(500);
     expect(await res.json()).toEqual({ error: "Internal error" });
     expect(spy).toHaveBeenCalled(); // logged on the server instead
     spy.mockRestore();
+  });
+});
+
+const send = async (method: string, path: string, json?: unknown, raw?: string) => {
+  const res = await app.request(path, {
+    method,
+    headers: { "content-type": "application/json" },
+    body: raw ?? (json === undefined ? undefined : JSON.stringify(json)),
+  });
+  return { status: res.status, body: await res.json() };
+};
+
+describe("starting a run", () => {
+  it("saves it, schedules it and returns 202 at once", async () => {
+    const { status, body } = await send("POST", "/api/runs", { task: "  Triage support case CASE-1004.  " });
+    expect(status).toBe(202);
+    expect(body.run).toMatchObject({ task: "Triage support case CASE-1004.", status: "queued", mode: "full", step: 0 });
+    expect(scheduled).toEqual([body.run.id]);
+    expect((await getRun(db, body.run.id))!.toolsOffered).toContain("send_reply");
+  });
+
+  it("readonly: write tools aren't offered", async () => {
+    const { body } = await send("POST", "/api/runs", { task: "Which cases are open?", readonly: true });
+    expect(body.run.mode).toBe("readonly");
+    expect((await getRun(db, body.run.id))!.toolsOffered).not.toContain("send_reply");
+  });
+
+  it("rejects an empty or missing task, and a body that isn't JSON", async () => {
+    expect(await send("POST", "/api/runs", { task: "   " })).toMatchObject({ status: 400, body: { error: expect.stringMatching(/^task:/) } });
+    expect(await send("POST", "/api/runs", {})).toMatchObject({ status: 400 });
+    expect(await send("POST", "/api/runs", undefined, "not json")).toEqual({ status: 400, body: { error: "body: expected JSON" } });
+    expect(scheduled).toEqual([]);
+  });
+});
+
+describe("deciding", () => {
+  const approvalOf = async (runId: string) => (await listApprovals(db, { runId }))[0];
+
+  it("approve: recorded with who decided, and the resumed run is scheduled", async () => {
+    const run = await pausedRun();
+    const a = await approvalOf(run.id);
+    const { status, body } = await send("POST", `/api/approvals/${a.id}/decide`, { decision: "approved", by: "alice" });
+    expect(status).toBe(200);
+    expect(body).toMatchObject({ runResumed: true, waitingFor: [], approval: { id: a.id, status: "approved", decidedBy: "alice" } });
+    expect(scheduled).toEqual([run.id]);
+  });
+
+  it("reject with a reason", async () => {
+    const run = await pausedRun();
+    const a = await approvalOf(run.id);
+    const { body } = await send("POST", `/api/approvals/${a.id}/decide`, { decision: "rejected", reason: "Wrong tone", by: "bob" });
+    expect(body.approval).toMatchObject({ status: "rejected", reason: "Wrong tone", decidedBy: "bob" });
+  });
+
+  it("one of two in a turn: not resumed yet, and says what it's still waiting for", async () => {
+    const model = fakeModel([{ calls: [{ name: "send_reply", args: { body: "hi" } }, { name: "escalate_case", args: { team: "billing" } }] }, { text: "done" }]);
+    const tools = fakeTools();
+    const run = await startRun(db, "Triage support case CASE-1001.", { model, tools });
+    await advanceRun(db, run.id, { model, tools });
+    const [reply, escalate] = await listApprovals(db, { runId: run.id });
+
+    const { body } = await send("POST", `/api/approvals/${reply.id}/decide`, { decision: "approved", by: "alice" });
+    expect(body).toMatchObject({ runResumed: false, waitingFor: [escalate.id] });
+    expect(scheduled).toEqual([]);
+  });
+
+  it("already decided is a 409 that says by whom; unknown is a 404", async () => {
+    const run = await pausedRun();
+    const a = await approvalOf(run.id);
+    await send("POST", `/api/approvals/${a.id}/decide`, { decision: "approved", by: "alice" });
+    const again = await send("POST", `/api/approvals/${a.id}/decide`, { decision: "rejected", by: "bob" });
+    expect(again).toMatchObject({ status: 409, body: { error: `${a.id} was already approved by alice` } });
+    expect(await send("POST", "/api/approvals/apr_nope/decide", { decision: "approved", by: "alice" })).toMatchObject({ status: 404 });
+  });
+
+  it("too late is a 410, and the run it expired is scheduled to carry on without it", async () => {
+    const run = await pausedRun();
+    const a = await approvalOf(run.id);
+    await db.query("update approvals set expires_at = now() - interval '1 second' where id = $1", [a.id]);
+    const { status, body } = await send("POST", `/api/approvals/${a.id}/decide`, { decision: "approved", by: "alice" });
+    expect(status).toBe(410);
+    expect(body.approval.status).toBe("expired");
+    expect(scheduled).toEqual([run.id]);
+  });
+
+  it("needs a decision and a name", async () => {
+    const run = await pausedRun();
+    const a = await approvalOf(run.id);
+    expect(await send("POST", `/api/approvals/${a.id}/decide`, { decision: "maybe", by: "alice" })).toMatchObject({ status: 400, body: { error: expect.stringMatching(/^decision:/) } });
+    expect(await send("POST", `/api/approvals/${a.id}/decide`, { decision: "approved" })).toMatchObject({ status: 400, body: { error: expect.stringMatching(/^by:/) } });
+    expect((await approvalOf(run.id)).status).toBe("pending");
+  });
+});
+
+describe("settings", () => {
+  it("reads and changes the approval expiry, within 1 minute to 7 days", async () => {
+    expect(await send("GET", "/api/settings/approval-expiry")).toEqual({ status: 200, body: { seconds: 86400 } });
+    expect(await send("PUT", "/api/settings/approval-expiry", { seconds: 120 })).toEqual({ status: 200, body: { seconds: 120 } });
+    expect(await getApprovalExpiry(db)).toBe(120);
+    expect(await send("PUT", "/api/settings/approval-expiry", { seconds: 5 })).toMatchObject({ status: 400, body: { error: expect.stringMatching(/^seconds: Approval expiry must be/) } });
+    expect(await send("PUT", "/api/settings/approval-expiry", { seconds: "2m" })).toMatchObject({ status: 400 });
+    expect(await getApprovalExpiry(db)).toBe(120);
+  });
+});
+
+describe("end to end through the API, with a real scheduler", () => {
+  it("start → pauses for the reply → approve → done", async () => {
+    const deps = { model: fakeModel(TRIAGE), tools: fakeTools() };
+    const scheduler = localScheduler(db, deps);
+    app = createApp({ db, deps, schedule: scheduler.scheduleAdvance });
+
+    const { body: started } = await send("POST", "/api/runs", { task: "Triage support case CASE-1004." });
+    await scheduler.idle();
+    const { body: paused } = await get(`/api/runs/${started.run.id}`);
+    expect(paused.status).toBe("awaiting_approval");
+
+    const [approval] = (await get("/api/approvals")).body.approvals;
+    await send("POST", `/api/approvals/${approval.id}/decide`, { decision: "approved", by: "alice" });
+    await scheduler.idle();
+
+    const { body: done } = await get(`/api/runs/${started.run.id}`);
+    expect(done).toMatchObject({ status: "done", answer: "Priority P2. Reply sent." });
+    expect(deps.tools.log.map((c) => c.name)).toEqual(["get_case", "search_knowledge_base", "update_case", "send_reply"]);
   });
 });

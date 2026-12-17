@@ -1,12 +1,21 @@
-// npm run serve: the API server (and, from step 4, the web app).
-// PORT defaults to 8787. Starting runs and the worker loop arrive in step 2.
+// npm run serve: the API server (and, from step 4, the web app). PORT defaults to 8787.
+//
+// One process does what the deployed system splits up:
+// - the API, which starts runs and records decisions
+// - a scheduler that advances runs in the background (Cloud Tasks when deployed)
+// - the worker loop: expire approvals and pick up stuck runs (Cloud Scheduler when deployed)
+// Gemini and the MCP server are connected once, at startup, and shared by every run.
 import "../env.js";
 import { serve } from "@hono/node-server";
+import { connectAgent } from "../agent/connect.js";
+import { startWorker, WORKER_INTERVAL_SECONDS } from "../cli/worker.js";
 import { DbBusyError, openDb } from "../db/client.js";
 import { migrate } from "../db/migrate.js";
+import { localScheduler } from "../runs/schedule.js";
 import { createApp } from "./app.js";
 
 const port = Number(process.env.PORT ?? 8787);
+const log = (text: string) => console.log(`[server] ${text}`);
 
 const db = await openDb().catch((err) => {
   if (!(err instanceof DbBusyError)) throw err;
@@ -14,19 +23,34 @@ const db = await openDb().catch((err) => {
   process.exit(1);
 });
 await migrate(db);
+const conn = await connectAgent();
 
-const server = serve({ fetch: createApp({ db }).fetch, port }, (info) => {
-  console.log(`API listening on http://localhost:${info.port}`);
+const scheduler = localScheduler(
+  db,
+  conn.deps,
+  (runId, err) => console.error(`[server] run ${runId} failed (the worker retries it):`, err instanceof Error ? err.message : err),
+  (runId, run) => log(run ? `${runId}: ${run.status} at step ${run.step}` : `${runId}: another runner has it`),
+);
+const worker = startWorker({ db, out: log }, conn.deps, { intervalMs: WORKER_INTERVAL_SECONDS * 1000, scheduler });
+const app = createApp({ db, deps: conn.deps, schedule: scheduler.scheduleAdvance });
+
+const server = serve({ fetch: app.fetch, port }, (info) => {
+  log(`listening on http://localhost:${info.port} (${db.engine}, worker every ${WORKER_INTERVAL_SECONDS}s)`);
 });
 
+// Stop taking requests and new work, let runs in progress reach their next save, then close.
+// A second signal stops at once: the lease runs out and the next process carries on.
 let stopping = false;
 const stop = () => {
-  if (stopping) process.exit(130); // a second Ctrl+C: don't wait
+  if (stopping) process.exit(130);
   stopping = true;
-  server.close(async () => {
-    await db.close();
-    process.exit(0);
-  });
+  log("stopping: finishing the runs in progress (Ctrl+C again to stop now)");
+  server.close();
+  void worker
+    .stop()
+    .then(() => conn.close())
+    .then(() => db.close())
+    .then(() => process.exit(0));
 };
 process.on("SIGINT", stop);
 process.on("SIGTERM", stop); // Cloud Run sends SIGTERM before stopping an instance

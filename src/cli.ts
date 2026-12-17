@@ -14,12 +14,10 @@ import "./env.js";
 import os from "node:os";
 import readline from "node:readline/promises";
 import { parseArgs } from "node:util";
-import { connectCrm } from "./agent/mcp-client.js";
-import { geminiModel } from "./agent/model.js";
-import { mcpTools } from "./agent/tools.js";
+import { connectAgent } from "./agent/connect.js";
 import { DbBusyError, openDb } from "./db/client.js";
 import { migrate } from "./db/migrate.js";
-import type { CliContext, Connection } from "./cli/context.js";
+import type { CliContext } from "./cli/context.js";
 import { decideCommand } from "./cli/decide.js";
 import { c } from "./cli/format.js";
 import { runsCommand, showCommand } from "./cli/runs.js";
@@ -50,12 +48,6 @@ const { values: flags, positionals } = parseArgs({
   },
 });
 
-/** Gemini and the CRM's MCP server (a child process), connected only when a run must be advanced. */
-async function connect(): Promise<Connection> {
-  const crm = await connectCrm();
-  return { deps: { model: geminiModel(), tools: mcpTools(crm) }, close: () => crm.close() };
-}
-
 const usage = (line: string) => {
   console.error(line);
   return 1;
@@ -69,7 +61,7 @@ const db = await openDb().catch((err) => {
 let code = 1;
 try {
   await migrate(db);
-  const ctx: CliContext = { db, out: (t) => console.log(t), connect, user: os.userInfo().username };
+  const ctx: CliContext = { db, out: (t) => console.log(t), connect: connectAgent, user: os.userInfo().username };
   const interactive = Boolean(process.stdin.isTTY) && !flags.detach;
 
   switch (command) {

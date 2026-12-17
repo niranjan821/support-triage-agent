@@ -1,6 +1,6 @@
 # Design: web interface
 
-**Status:** approved, being built (step 1 done) · **Date:** 2026-12-16
+**Status:** approved, being built (steps 1–2 done) · **Date:** 2026-12-16
 
 ## Problem
 
@@ -103,7 +103,7 @@ Node positions can be dragged and are saved in the browser.
 Each step is reviewed before it's committed.
 
 1. ✅ API server, read routes, tests
-2. Write routes: start a run, decide, settings; the server's scheduler and worker loop
+2. ✅ Write routes: start a run, decide, settings; the server's scheduler and worker loop
 3. Event hub and `/api/events` (SSE), model text in `model_call`; tests
 4. Web app shell, design direction, approvals panel
 5. Chat panel and run drawer

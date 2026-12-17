@@ -3,14 +3,22 @@
 // Design: docs/design/web-ui.md
 import { Hono } from "hono";
 import { z } from "zod";
+import { startRun } from "../agent/agent.js";
 import type { Db } from "../db/client.js";
-import { expireApprovals, listApprovals } from "../runs/approvals.js";
+import type { AdvanceDeps } from "../runs/advance.js";
+import { decide, expireApprovals, getApproval, listApprovals } from "../runs/approvals.js";
+import type { Schedule } from "../runs/schedule.js";
+import { getApprovalExpiry, setApprovalExpiry } from "../runs/settings.js";
 import { getRun, listEvents, listRuns } from "../runs/store.js";
 import { RUN_STATUSES } from "../runs/types.js";
 import { runDetail, runSummary } from "./views.js";
 
 export interface ServerContext {
   db: Db;
+  /** The model and tools new runs start with (Gemini + the MCP server for real, the fakes in tests). */
+  deps: Pick<AdvanceDeps, "model" | "tools">;
+  /** "Advance this run soon, somewhere": in this process for now, Cloud Tasks when deployed. */
+  schedule: Schedule;
 }
 
 const APPROVAL_STATUSES = ["pending", "approved", "rejected", "expired"] as const;
@@ -22,6 +30,18 @@ const runsQuery = z.object({
 const approvalsQuery = z.object({
   status: z.enum(APPROVAL_STATUSES).default("pending"),
 });
+
+const newRunBody = z.object({
+  task: z.string().trim().min(1).max(2000),
+  readonly: z.boolean().default(false),
+});
+const decideBody = z.object({
+  decision: z.enum(["approved", "rejected"]),
+  reason: z.string().trim().max(1000).optional(),
+  /** Who decided: kept in the browser for now, from sign-in once there is one. */
+  by: z.string().trim().min(1).max(100),
+});
+const expiryBody = z.object({ seconds: z.number().int() });
 
 /** Thrown for a bad request; turned into a 400 with the message. */
 class BadRequest extends Error {}
@@ -35,8 +55,17 @@ function parse<T extends z.ZodType>(schema: T, input: unknown): z.infer<T> {
   return result.data;
 }
 
+/** The JSON body, or a 400 if it isn't JSON. */
+async function body(req: { json(): Promise<unknown> }) {
+  try {
+    return await req.json();
+  } catch {
+    throw new BadRequest("body: expected JSON");
+  }
+}
+
 export function createApp(ctx: ServerContext) {
-  const { db } = ctx;
+  const { db, deps, schedule } = ctx;
   const app = new Hono();
 
   app.get("/api/health", (c) => c.json({ ok: true }));
@@ -61,6 +90,54 @@ export function createApp(ctx: ServerContext) {
     const { status } = parse(approvalsQuery, c.req.query());
     await expireApprovals(db);
     return c.json({ approvals: await listApprovals(db, { status }) });
+  });
+
+  // Start a run. It's saved before this returns and advanced in the background: 202, follow it
+  // with GET /api/runs/:id (or the event stream).
+  app.post("/api/runs", async (c) => {
+    const { task, readonly } = parse(newRunBody, await body(c.req));
+    const run = await startRun(db, task, { ...deps, mode: readonly ? "readonly" : "full" });
+    schedule(run.id);
+    return c.json({ run: runSummary(run) }, 202);
+  });
+
+  // Decide an approval, the same way as `npm run approve`. If it was the turn's last open
+  // decision, the run resumes and is scheduled.
+  app.post("/api/approvals/:id/decide", async (c) => {
+    const id = c.req.param("id");
+    const { decision, reason, by } = parse(decideBody, await body(c.req));
+    const found = await getApproval(db, id);
+    if (!found) return c.json({ error: `No approval ${id}` }, 404);
+
+    // Overdue: expired here first (and its run resumed), the same as the sweep would.
+    const { resumedRunIds } = await expireApprovals(db, { runId: found.runId });
+    for (const runId of resumedRunIds) schedule(runId);
+
+    const result = await decide(db, id, decision, { by, reason: reason || undefined });
+    if (!result.ok) {
+      const now = result.approval;
+      if (result.reason === "not_found") return c.json({ error: `No approval ${id}` }, 404);
+      return result.reason === "expired"
+        ? c.json({ error: `${id} expired before it was decided; the run continued without it`, approval: now }, 410)
+        : c.json({ error: `${id} was already ${now?.status}${now?.decidedBy ? ` by ${now.decidedBy}` : ""}`, approval: now }, 409);
+    }
+    if (result.runResumed) schedule(found.runId);
+    const waiting = result.runResumed ? [] : await listApprovals(db, { runId: found.runId, step: found.step, status: "pending" });
+    return c.json({ approval: result.approval, runResumed: result.runResumed, waitingFor: waiting.map((a) => a.id) });
+  });
+
+  app.get("/api/settings/approval-expiry", async (c) => c.json({ seconds: await getApprovalExpiry(db) }));
+
+  // Applies to new approvals only: waiting ones keep their deadline.
+  app.put("/api/settings/approval-expiry", async (c) => {
+    const { seconds } = parse(expiryBody, await body(c.req));
+    try {
+      await setApprovalExpiry(db, seconds);
+    } catch (err) {
+      if (err instanceof RangeError) throw new BadRequest(`seconds: ${err.message}`);
+      throw err;
+    }
+    return c.json({ seconds });
   });
 
   app.notFound((c) => c.json({ error: "Not found" }, 404));
