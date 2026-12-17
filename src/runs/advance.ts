@@ -187,7 +187,16 @@ class Runner {
     });
     this.checkLease();
     const totalTokens = this.run.totalTokens + turn.usage.totalTokens;
-    this.emit({ type: "model_call", step, model: turn.model, inputTokens: turn.usage.inputTokens, outputTokens: turn.usage.outputTokens, ms: Date.now() - t0 });
+    this.emit({
+      type: "model_call",
+      step,
+      model: turn.model,
+      inputTokens: turn.usage.inputTokens,
+      outputTokens: turn.usage.outputTokens,
+      ms: Date.now() - t0,
+      // What the model said this turn (its reasoning, or the final answer), for the live view.
+      ...(turn.text ? { text: clip(turn.text, MODEL_TEXT_LIMIT) } : {}),
+    });
 
     if (!turn.content) {
       await this.end("done", "(model returned no content)", { step, totalTokens });
@@ -402,3 +411,7 @@ class Runner {
 export const idempotencyKey = (runId: string, step: number, callIndex: number) => `${runId}:${step}:${callIndex}`;
 
 const toRunEvent = ({ type, ...data }: AuditEvent) => ({ type, data });
+
+/** How much of the model's text a model_call event keeps: enough for the live view, small enough for every row. */
+export const MODEL_TEXT_LIMIT = 2000;
+const clip = (text: string, max: number) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);

@@ -13,6 +13,7 @@ import { DbBusyError, openDb } from "../db/client.js";
 import { migrate } from "../db/migrate.js";
 import { localScheduler } from "../runs/schedule.js";
 import { createApp } from "./app.js";
+import { createEventHub } from "./events.js";
 
 const port = Number(process.env.PORT ?? 8787);
 const log = (text: string) => console.log(`[server] ${text}`);
@@ -32,7 +33,8 @@ const scheduler = localScheduler(
   (runId, run) => log(run ? `${runId}: ${run.status} at step ${run.step}` : `${runId}: another runner has it`),
 );
 const worker = startWorker({ db, out: log }, conn.deps, { intervalMs: WORKER_INTERVAL_SECONDS * 1000, scheduler });
-const app = createApp({ db, deps: conn.deps, schedule: scheduler.scheduleAdvance });
+const events = createEventHub(db);
+const app = createApp({ db, deps: conn.deps, schedule: scheduler.scheduleAdvance, events });
 
 const server = serve({ fetch: app.fetch, port }, (info) => {
   log(`listening on http://localhost:${info.port} (${db.engine}, worker every ${WORKER_INTERVAL_SECONDS}s)`);
@@ -45,6 +47,7 @@ const stop = () => {
   if (stopping) process.exit(130);
   stopping = true;
   log("stopping: finishing the runs in progress (Ctrl+C again to stop now)");
+  events.close(); // open streams never end on their own, and server.close() waits for them
   server.close();
   void worker
     .stop()

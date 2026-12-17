@@ -15,6 +15,7 @@ import { localScheduler } from "../src/runs/schedule.js";
 import { getApprovalExpiry } from "../src/runs/settings.js";
 import { getRun } from "../src/runs/store.js";
 import { createApp, type App, type ServerContext } from "../src/server/app.js";
+import { createEventHub } from "../src/server/events.js";
 import { fakeModel, fakeTools, type ScriptedTurn } from "./fakes.js";
 
 /** Two reads, then a low-risk write and a reply that needs a human, then a summary. */
@@ -29,7 +30,13 @@ let app: App;
 let scheduled: string[];
 /** The app with the fakes, and a schedule that only records (tests that need runs to move use a real scheduler). */
 const appWith = (extra: Partial<ServerContext> = {}) =>
-  createApp({ db, deps: { model: fakeModel(TRIAGE), tools: fakeTools() }, schedule: (id) => void scheduled.push(id), ...extra });
+  createApp({
+    db,
+    deps: { model: fakeModel(TRIAGE), tools: fakeTools() },
+    schedule: (id) => void scheduled.push(id),
+    events: createEventHub(db),
+    ...extra,
+  });
 beforeEach(async () => {
   db = await openDb({ engine: "pglite" });
   await migrate(db);
@@ -243,7 +250,7 @@ describe("end to end through the API, with a real scheduler", () => {
   it("start → pauses for the reply → approve → done", async () => {
     const deps = { model: fakeModel(TRIAGE), tools: fakeTools() };
     const scheduler = localScheduler(db, deps);
-    app = createApp({ db, deps, schedule: scheduler.scheduleAdvance });
+    app = appWith({ deps, schedule: scheduler.scheduleAdvance });
 
     const { body: started } = await send("POST", "/api/runs", { task: "Triage support case CASE-1004." });
     await scheduler.idle();

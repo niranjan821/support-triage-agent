@@ -1,6 +1,6 @@
 # Design: web interface
 
-**Status:** approved, being built (steps 1–2 done) · **Date:** 2026-12-16
+**Status:** approved, being built (steps 1–3 done) · **Date:** 2026-12-16
 
 ## Problem
 
@@ -64,14 +64,15 @@ Input is validated with zod (already a dependency). Responses use the same field
 ### The event stream
 
 - **One stream for all runs.** The page needs everything anyway: the approvals panel refreshes on `approval_*` events, the canvas lights up on any run, the chat follows its own run. Filtering happens in the browser. Fine at this scale; per-run streams are an easy change later.
-- **The hub** keeps the last id it saw and runs `select ... from run_events where id > $last order by id limit 500` every 500ms, **only while at least one browser is connected.** New rows go to every open stream.
-- **Reconnects:** the browser sends `Last-Event-ID`; that stream first gets the rows it missed from the table, then joins the live feed. Nothing is lost while a laptop sleeps.
+- **The hub** (`src/server/events.ts`) reads new `run_events` rows every 500ms, **only while at least one browser is connected,** and hands each to every open stream. A stream starts from now: the page loads the current state from the REST routes, the stream brings what changes.
+- **Reconnects:** the browser sends `Last-Event-ID`. The stream signs up for live events first and holds them, replays the rows it missed from the table, then sends the held ones it didn't already replay (and later skips any live row the replay covered). Signing up after the replay would lose rows saved in between. Past 1,000 missed rows it sends `event: reset` instead, and the browser reloads its state.
 - **A heartbeat comment every 15s**, so proxies and Cloud Run don't close an idle stream.
-- **`bigserial` ids aren't strictly in commit order** across concurrent transactions: a row with a lower id can become visible after a higher one was read. The hub reads with a short overlap (it re-reads the last few ids' window) and the browser ignores ids it has already seen. Worth explaining in an interview.
+- **`bigserial` ids aren't in commit order.** An id is taken at INSERT, not at COMMIT: two runs saving at once can get 102 and 103, and 103 can commit first. A reader that remembers only "the last id I saw" would skip 102 forever. The hub keeps a cursor that only moves over ids it has sent: at a missing id it waits, and asks again next read (excluding the ids above it already sent, so nothing goes out twice). A missing id can also be a rolled-back insert that will never appear, so after 2s the hub stops waiting for it. Worth explaining in an interview.
+- **Shutdown:** an SSE stream never ends on its own, and `server.close()` waits for open connections. On SIGTERM the server closes the hub first, which ends every stream.
 
 ### What the chat shows
 
-Today `run_events` records `model_call` without the model's text, so the stream can't show "thinking". Step 3 adds the (clipped) text to the `model_call` event. The final answer is on the run (`run_end` triggers a fetch).
+Each `model_call` event carries what the model said that turn (`text`, up to 2,000 characters), so the chat can show the agent's reasoning as it goes. The full final answer is on the run (`run_end` triggers a fetch).
 
 ### The canvas
 
@@ -104,7 +105,7 @@ Each step is reviewed before it's committed.
 
 1. ✅ API server, read routes, tests
 2. ✅ Write routes: start a run, decide, settings; the server's scheduler and worker loop
-3. Event hub and `/api/events` (SSE), model text in `model_call`; tests
+3. ✅ Event hub and `/api/events` (SSE), model text in `model_call`; tests
 4. Web app shell, design direction, approvals panel
 5. Chat panel and run drawer
 6. Live architecture canvas

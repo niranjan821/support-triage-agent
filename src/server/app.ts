@@ -11,6 +11,7 @@ import type { Schedule } from "../runs/schedule.js";
 import { getApprovalExpiry, setApprovalExpiry } from "../runs/settings.js";
 import { getRun, listEvents, listRuns } from "../runs/store.js";
 import { RUN_STATUSES } from "../runs/types.js";
+import { streamEvents, type EventHub } from "./events.js";
 import { runDetail, runSummary } from "./views.js";
 
 export interface ServerContext {
@@ -19,6 +20,8 @@ export interface ServerContext {
   deps: Pick<AdvanceDeps, "model" | "tools">;
   /** "Advance this run soon, somewhere": in this process for now, Cloud Tasks when deployed. */
   schedule: Schedule;
+  /** Reads new run_events rows for the live stream (GET /api/events). */
+  events: EventHub;
 }
 
 const APPROVAL_STATUSES = ["pending", "approved", "rejected", "expired"] as const;
@@ -65,7 +68,7 @@ async function body(req: { json(): Promise<unknown> }) {
 }
 
 export function createApp(ctx: ServerContext) {
-  const { db, deps, schedule } = ctx;
+  const { db, deps, schedule, events: hub } = ctx;
   const app = new Hono();
 
   app.get("/api/health", (c) => c.json({ ok: true }));
@@ -139,6 +142,9 @@ export function createApp(ctx: ServerContext) {
     }
     return c.json({ seconds });
   });
+
+  // Live updates: every new run event, for every run (the browser filters).
+  app.get("/api/events", (c) => streamEvents(c, db, hub));
 
   app.notFound((c) => c.json({ error: "Not found" }, 404));
   app.onError((err, c) => {

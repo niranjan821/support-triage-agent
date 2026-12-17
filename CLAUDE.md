@@ -11,7 +11,7 @@ AI agent that triages support cases for Ledgerly, a fictional invoicing SaaS. It
 - `db/migrations/`: numbered plain SQL files, applied in order
 - `src/runs/`: saved runs (pausable, resumable): the agent loop `advanceRun`, approvals and `decide()`, expiry and the `sweep`, retry limit, status rules, leases and fenced saves. Design: `docs/design/pausable-runs.md`
 - `src/cli.ts`, `src/cli/`: command line; each command takes a `CliContext` (db, output, connect) so tests run it with fakes. Demo: `docs/demo.md`
-- `src/server/`: HTTP API (Hono) over the same functions as the CLI; `createApp({ db, deps, schedule })` builds it without a port, so tests use `app.request()` with the fakes. `main.ts` connects Gemini + MCP once (`src/agent/connect.ts`) and runs the scheduler and worker loop in the same process. `views.ts` keeps the model conversation and prompt out of responses. Design: `docs/design/web-ui.md`
+- `src/server/`: HTTP API (Hono) over the same functions as the CLI; `createApp({ db, deps, schedule })` builds it without a port, so tests use `app.request()` with the fakes. `main.ts` connects Gemini + MCP once (`src/agent/connect.ts`) and runs the scheduler and worker loop in the same process. `views.ts` keeps the model conversation and prompt out of responses. `events.ts` is the event hub behind `GET /api/events` (SSE): one reader of `run_events` per server, holding at gaps because ids commit out of order. Design: `docs/design/web-ui.md`
 - `tests/fakes.ts`: fake model and tools for testing the loop without an API key
 - `evals/`: scenario evals (code checks plus an LLM judge), each driven through real pauses (`evals/pause.ts`: reopen everything, then approve, reject or expire per the case's `decide` rule); CI fails below an 85% pass rate
 
