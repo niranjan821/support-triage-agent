@@ -10,6 +10,7 @@ import { useRunDrawer } from "../../lib/run-drawer";
 import { describeEvent, eventTone, formatDuration, runStats, STATUS, TONE_TEXT } from "../../lib/runs";
 import { cn } from "../../lib/utils";
 import { ArgsView } from "../approvals/ArgsView";
+import { Markdown } from "../ui/Markdown";
 
 export function RunDrawer() {
   const { runId, close } = useRunDrawer();
@@ -69,7 +70,7 @@ function RunView({ runId }: { runId: string }) {
       <div className="flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto px-6 py-5">
         {run.answer && (
           <Section title="Answer">
-            <p className="whitespace-pre-wrap">{run.answer.trim()}</p>
+            <Markdown>{run.answer}</Markdown>
           </Section>
         )}
         {(run.error || run.lastError) && (
@@ -179,7 +180,7 @@ function Timeline({ run }: { run: RunDetail }) {
             <span className="text-muted">+{formatDuration(new Date(e.ts).getTime() - t0)}</span>
             <span className={tone === "muted" ? "text-ink-2" : TONE_TEXT[tone]}>{e.type}</span>
             <span className="break-words text-muted">{describeEvent(e)}</span>
-            {text && <p className="col-start-3 font-sans text-[13px] leading-5 whitespace-pre-wrap text-ink-2">{text}</p>}
+            {text && <Markdown className="col-start-3 font-sans text-[13px] leading-5 text-ink-2">{text}</Markdown>}
           </li>
         );
       })}

@@ -256,6 +256,26 @@ describe("run drawer", () => {
   });
 });
 
+describe("answers", () => {
+  it("are shown as Markdown, with any HTML in them left out", async () => {
+    const answer = [
+      "### Summary for CASE-1004",
+      "- **Priority**: P2 [KB-004]",
+      '<img src="x" onerror="alert(1)"><script>alert(2)</script>',
+      "[click](javascript:alert(3))",
+    ].join("\n\n");
+    api([run({ id: "run_md", answer })]);
+    const { container } = renderWithProviders(<ChatPanel />);
+
+    const done = await card("run_md");
+    expect(within(done).getByRole("heading", { name: "Summary for CASE-1004" })).toBeInTheDocument();
+    expect(within(done).getByText("Priority", { selector: "strong" })).toBeInTheDocument();
+    expect(within(done).getByRole("listitem")).toHaveTextContent("Priority: P2 [KB-004]");
+    expect(container.querySelector("img, script")).toBeNull();
+    expect(within(done).getByText("click").closest("a")?.getAttribute("href") ?? "").not.toMatch(/javascript/i);
+  });
+});
+
 describe("how a run reads", () => {
   it("names each tool call by what happened to it", () => {
     const chips = toolChips([

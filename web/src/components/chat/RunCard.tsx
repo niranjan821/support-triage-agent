@@ -7,6 +7,7 @@ import { useRunDrawer } from "../../lib/run-drawer";
 import { isFinal, latestText, runStats, STATUS, toolChips, TONE_TEXT } from "../../lib/runs";
 import { cn } from "../../lib/utils";
 import { heldTools, turnId } from "../approvals/ApprovalGroup";
+import { Markdown } from "../ui/Markdown";
 
 /** Scroll the approvals panel to this turn and put focus on its first button. */
 function review(runId: string, step: number) {
@@ -59,11 +60,11 @@ export function RunCard({ summary }: { summary: RunSummary }) {
 
         {final ? (
           <>
-            {run.answer && <p className="line-clamp-6 whitespace-pre-wrap">{run.answer.trim()}</p>}
+            {run.answer && <Markdown className="line-clamp-6">{run.answer}</Markdown>}
             {run.error && <p className="text-bad-text">{run.error}</p>}
           </>
         ) : (
-          thinking && <p className="line-clamp-4 whitespace-pre-wrap text-ink-2">{thinking}</p>
+          thinking && <Markdown className="line-clamp-4 text-ink-2">{thinking}</Markdown>
         )}
 
         {(chips.length > 0 || held.length > 0) && (
