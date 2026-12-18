@@ -1,4 +1,4 @@
-// npm run serve: the API server (and, from step 4, the web app). PORT defaults to 8787.
+// npm run serve: the API server, and the web app if it has been built. PORT defaults to 8787.
 //
 // One process does what the deployed system splits up:
 // - the API, which starts runs and records decisions
@@ -6,6 +6,7 @@
 // - the worker loop: expire approvals and pick up stuck runs (Cloud Scheduler when deployed)
 // Gemini and the MCP server are connected once, at startup, and shared by every run.
 import "../env.js";
+import { existsSync } from "node:fs";
 import { serve } from "@hono/node-server";
 import { connectAgent } from "../agent/connect.js";
 import { startWorker, WORKER_INTERVAL_SECONDS } from "../cli/worker.js";
@@ -34,10 +35,13 @@ const scheduler = localScheduler(
 );
 const worker = startWorker({ db, out: log }, conn.deps, { intervalMs: WORKER_INTERVAL_SECONDS * 1000, scheduler });
 const events = createEventHub(db);
-const app = createApp({ db, deps: conn.deps, schedule: scheduler.scheduleAdvance, events });
+// The built web app, if there is one (npm run build). In dev, Vite serves it instead.
+const webDir = existsSync("dist/web/index.html") ? "dist/web" : undefined;
+const app = createApp({ db, deps: conn.deps, schedule: scheduler.scheduleAdvance, events, webDir });
 
 const server = serve({ fetch: app.fetch, port }, (info) => {
   log(`listening on http://localhost:${info.port} (${db.engine}, worker every ${WORKER_INTERVAL_SECONDS}s)`);
+  log(webDir ? `web app: http://localhost:${info.port}` : "no web app built: npm run dev for the page, or npm run build");
 });
 
 // Stop taking requests and new work, let runs in progress reach their next save, then close.

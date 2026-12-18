@@ -10,3 +10,6 @@ evals/results
 CLAUDE.local.md
 misc
 .neon
+
+# Built web app (npm run build)
+dist

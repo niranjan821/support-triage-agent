@@ -1,7 +1,8 @@
 // The HTTP API: a thin layer over the same functions the CLI uses, so the rules live in one
 // place. createApp() builds the app without opening a port: tests call app.request() directly.
 // Design: docs/design/web-ui.md
-import { Hono } from "hono";
+import { serveStatic } from "@hono/node-server/serve-static";
+import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
 import { startRun } from "../agent/agent.js";
 import type { Db } from "../db/client.js";
@@ -22,6 +23,8 @@ export interface ServerContext {
   schedule: Schedule;
   /** Reads new run_events rows for the live stream (GET /api/events). */
   events: EventHub;
+  /** The built web app (dist/web) to send for every path outside /api. Left out in dev: Vite serves it. */
+  webDir?: string;
 }
 
 const APPROVAL_STATUSES = ["pending", "approved", "rejected", "expired"] as const;
@@ -145,6 +148,18 @@ export function createApp(ctx: ServerContext) {
 
   // Live updates: every new run event, for every run (the browser filters).
   app.get("/api/events", (c) => streamEvents(c, db, hub));
+
+  if (ctx.webDir) {
+    const root = ctx.webDir;
+    // Hashed files (assets/app-3f9a.js) never change; index.html must always be the newest.
+    const cache = (path: string, c: { header(k: string, v: string): void }) =>
+      c.header("Cache-Control", /[\\/]assets[\\/]/.test(path) ? "public, max-age=31536000, immutable" : "no-cache");
+    const outsideApi = (handler: MiddlewareHandler): MiddlewareHandler => (c, next) =>
+      c.req.path === "/api" || c.req.path.startsWith("/api/") ? next() : handler(c, next);
+    app.use("*", outsideApi(serveStatic({ root, onFound: cache })));
+    // The app has one page: any other path gets it (unknown /api paths still get JSON 404s).
+    app.get("*", outsideApi(serveStatic({ root, path: "index.html", onFound: cache })));
+  }
 
   app.notFound((c) => c.json({ error: "Not found" }, 404));
   app.onError((err, c) => {

@@ -1,6 +1,6 @@
 # Design: web interface
 
-**Status:** approved, being built (steps 1–3 done) · **Date:** 2026-12-16
+**Status:** approved, being built (steps 1–4 done) · **Date:** 2026-12-16
 
 ## Problem
 
@@ -70,6 +70,14 @@ Input is validated with zod (already a dependency). Responses use the same field
 - **`bigserial` ids aren't in commit order.** An id is taken at INSERT, not at COMMIT: two runs saving at once can get 102 and 103, and 103 can commit first. A reader that remembers only "the last id I saw" would skip 102 forever. The hub keeps a cursor that only moves over ids it has sent: at a missing id it waits, and asks again next read (excluding the ids above it already sent, so nothing goes out twice). A missing id can also be a rolled-back insert that will never appear, so after 2s the hub stops waiting for it. Worth explaining in an interview.
 - **Shutdown:** an SSE stream never ends on its own, and `server.close()` waits for open connections. On SIGTERM the server closes the hub first, which ends every stream.
 
+### The page (step 4)
+
+- **Design direction: "operations console".** Dark graphite, borders over shadows, Geist and Geist Mono (bundled, not loaded from Google). One accent, amber, means "a person is needed"; running is cyan, done green, rejected or failed red. Tokens are in `web/src/index.css`.
+- **Data:** TanStack Query over the REST routes. One `EventSource` for the page (`web/src/lib/live.ts`): an event only marks data stale (`approval_*`, `run_paused`, `run_resumed` → the approvals list and that run), and the data is reloaded from the API. Repeated ids are dropped. A `reset` event, or a new connection after the browser gave up on one, reloads everything.
+- **Approvals panel:** one group per turn (run + step), the soonest to expire first. A group with several approvals says the run resumes only when all are decided, and lists the writes held until then (from `writes_held`). A reply is shown as the email; other writes as fields. Decisions wait for the server; a 409 or 410 becomes a notice that stays until dismissed, and the list reloads.
+- **The approver's name** is asked the first time it's needed (closing the dialog decides nothing), kept in `localStorage`, and changed from the top bar.
+- **Dev and prod:** `npm run dev` runs the API and Vite (5173, forwarding `/api`). `npm run build` writes `dist/web`; `npm run serve` sends it when it exists (hashed assets cached for a year, `index.html` never), and any path outside `/api` gets `index.html`.
+
 ### What the chat shows
 
 Each `model_call` event carries what the model said that turn (`text`, up to 2,000 characters), so the chat can show the agent's reasoning as it goes. The full final answer is on the run (`run_end` triggers a fetch).
@@ -106,7 +114,7 @@ Each step is reviewed before it's committed.
 1. ✅ API server, read routes, tests
 2. ✅ Write routes: start a run, decide, settings; the server's scheduler and worker loop
 3. ✅ Event hub and `/api/events` (SSE), model text in `model_call`; tests
-4. Web app shell, design direction, approvals panel
+4. ✅ Web app shell, design direction, approvals panel
 5. Chat panel and run drawer
 6. Live architecture canvas
 7. Polish, Playwright test, `docs/demo.md` and README screenshots

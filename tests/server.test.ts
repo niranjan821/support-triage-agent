@@ -266,3 +266,33 @@ describe("end to end through the API, with a real scheduler", () => {
     expect(deps.tools.log.map((c) => c.name)).toEqual(["get_case", "search_knowledge_base", "update_case", "send_reply"]);
   });
 });
+
+describe("the built web app", () => {
+  it("sends the app's files, index.html for any other page, and keeps /api paths as JSON", async () => {
+    const { mkdtempSync, mkdirSync, writeFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const { tmpdir } = await import("node:os");
+    const dir = mkdtempSync(join(tmpdir(), "triage-web-"));
+    mkdirSync(join(dir, "assets"));
+    writeFileSync(join(dir, "index.html"), "<!doctype html><title>app</title>");
+    writeFileSync(join(dir, "assets", "app-3f9a.js"), "console.log(1)");
+    app = appWith({ webDir: dir });
+
+    const page = await app.request("/");
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain("<title>app</title>");
+    expect(page.headers.get("cache-control")).toBe("no-cache");
+
+    const asset = await app.request("/assets/app-3f9a.js");
+    expect(asset.status).toBe(200);
+    expect(asset.headers.get("cache-control")).toContain("immutable");
+
+    const deepLink = await app.request("/runs/run_A");
+    expect(await deepLink.text()).toContain("<title>app</title>");
+
+    const unknownApi = await app.request("/api/nope");
+    expect(unknownApi.status).toBe(404);
+    expect(await unknownApi.json()).toEqual({ error: "Not found" });
+    expect((await app.request("/api/health")).status).toBe(200);
+  });
+});

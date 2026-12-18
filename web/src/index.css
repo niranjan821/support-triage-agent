@@ -1,0 +1,44 @@
+@import "tailwindcss";
+
+/* "Operations console": dark graphite, borders over shadows, one accent (amber = a person is needed). */
+@theme {
+  --font-sans: "Geist", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, monospace;
+
+  --color-ground: #0e0f11;
+  --color-panel: #15171a;
+  --color-raised: #1c1f23;
+  --color-line: #23262b;
+  --color-edge: #2b2f35;
+  --color-ink: #e6e7e9;
+  --color-ink-2: #b4b8be;
+  --color-muted: #8b9096;
+  --color-idle: #4a4f57;
+
+  --color-human: #f5a524;
+  --color-human-bright: #ffc35c;
+  --color-human-text: #d9a14a;
+  --color-human-soft: #2a1f0b;
+  --color-human-line: #3a2e16;
+
+  --color-live: #38bdf8;
+  --color-ok: #4ade80;
+  --color-bad: #f87171;
+  --color-bad-text: #fca5a5;
+  --color-bad-soft: #2a1416;
+  --color-bad-line: #4a2226;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+body {
+  margin: 0;
+  background: var(--color-ground);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 20px;
+}
