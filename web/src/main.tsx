@@ -10,6 +10,7 @@ import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { DeciderProvider } from "./lib/decider";
 import { LiveProvider } from "./lib/live-context";
+import { RunDrawerProvider } from "./lib/run-drawer";
 
 // Live events keep the data fresh, so no refetching on every window focus.
 const queryClient = new QueryClient({ defaultOptions: { queries: { refetchOnWindowFocus: false, retry: 1 } } });
@@ -19,7 +20,9 @@ createRoot(document.getElementById("root")!).render(
     <QueryClientProvider client={queryClient}>
       <LiveProvider>
         <DeciderProvider>
-          <App />
+          <RunDrawerProvider>
+            <App />
+          </RunDrawerProvider>
         </DeciderProvider>
       </LiveProvider>
     </QueryClientProvider>

@@ -53,5 +53,6 @@ describe("live feed", () => {
     expect(staleKeys({ type: "approval_requested", runId: "run_A" })).toEqual([["approvals"], ["run", "run_A"]]);
     expect(staleKeys({ type: "run_paused", runId: "run_A" })).toEqual([["approvals"], ["run", "run_A"]]);
     expect(staleKeys({ type: "tool_call", runId: "run_A" })).toEqual([["run", "run_A"]]);
+    expect(staleKeys({ type: "run_start", runId: "run_A" })).toEqual([["runs"], ["run", "run_A"]]); // joins the chat feed
   });
 });

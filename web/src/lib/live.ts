@@ -35,6 +35,8 @@ export function staleKeys(event: Pick<LiveEvent, "type" | "runId">): (readonly u
   if (event.type.startsWith("approval_") || event.type === "run_paused" || event.type === "run_resumed") {
     return [keys.approvals, run];
   }
+  // A new run joins the chat feed.
+  if (event.type === "run_start") return [keys.runs, run];
   return [run];
 }
 

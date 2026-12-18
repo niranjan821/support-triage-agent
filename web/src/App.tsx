@@ -1,7 +1,9 @@
 import { ApprovalsPanel } from "./components/approvals/ApprovalsPanel";
+import { ChatPanel } from "./components/chat/ChatPanel";
+import { RunDrawer } from "./components/run/RunDrawer";
 import { TopBar } from "./components/TopBar";
 
-/** Until steps 5 and 6: says what goes here, in the page's own style. */
+/** Until step 6: says what goes here, in the page's own style. */
 function Upcoming({ title, text, className }: { title: string; text: string; className?: string }) {
   return (
     <section aria-label={title} className={className}>
@@ -22,8 +24,9 @@ export function App() {
           text="The live architecture view arrives in step 6."
           className="bg-[radial-gradient(#1c1f23_1px,transparent_1px)] [background-size:20px_20px]"
         />
-        <Upcoming title="Chat" text="Start and follow runs here, from step 5." className="border-line lg:border-l" />
+        <ChatPanel />
       </div>
+      <RunDrawer />
     </div>
   );
 }

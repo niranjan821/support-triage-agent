@@ -1,6 +1,6 @@
 # Design: web interface
 
-**Status:** approved, being built (steps 1–4 done) · **Date:** 2026-12-16
+**Status:** approved, being built (steps 1–5 done) · **Date:** 2026-12-16
 
 ## Problem
 
@@ -82,6 +82,13 @@ Input is validated with zod (already a dependency). Responses use the same field
 
 Each `model_call` event carries what the model said that turn (`text`, up to 2,000 characters), so the chat can show the agent's reasoning as it goes. The full final answer is on the run (`run_end` triggers a fetch).
 
+### The chat and the run drawer (step 5)
+
+- **The feed** shows the last 10 runs from anywhere (this page, the CLI, the evals), oldest first, so the newest sits above the input. Each run is the task as the person's message, then a card: the status, the latest thing the model said (the answer once it's finished), one chip per tool call (`✓ get_case`, `rejected · send_reply`, `held · update_case`), and, when paused, an amber bar whose **Review** scrolls the approvals panel to that turn. A `run_start` event marks the list stale, so runs started anywhere appear; every other event reloads only its own run.
+- **Sending** posts `{ task, readonly }` to `/api/runs`; the input clears when the server accepts it, and an error is shown with the message kept. **Read-only** runs get no write tools at all.
+- **Scrolling:** the feed stays at the bottom while cards grow, until the person scrolls up to read something older; a new run brings it back.
+- **The run drawer** opens from a card or an approval group: status, answer, approvals (who decided, and why), each tool call with its arguments and result, and the timeline in the same words as `npm run show`, with the model's text under each `model_call`. The run id is in the URL (`?run=run_x`, with `replaceState`, so it doesn't fill the browser's history): a link opens it directly.
+
 ### The canvas
 
 Nodes: **Support lead → Agent loop**, then **Gemini**, **MCP server → CRM / Help center**, **Human approval**, **Run state (Postgres)** and **Audit log**. What lights up:
@@ -115,7 +122,7 @@ Each step is reviewed before it's committed.
 2. ✅ Write routes: start a run, decide, settings; the server's scheduler and worker loop
 3. ✅ Event hub and `/api/events` (SSE), model text in `model_call`; tests
 4. ✅ Web app shell, design direction, approvals panel
-5. Chat panel and run drawer
+5. ✅ Chat panel and run drawer
 6. Live architecture canvas
 7. Polish, Playwright test, `docs/demo.md` and README screenshots
 

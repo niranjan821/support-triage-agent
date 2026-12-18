@@ -21,11 +21,13 @@ export interface Approval {
   createdAt: string;
 }
 
+export type RunStatus = "queued" | "running" | "awaiting_approval" | "done" | "failed" | "step_limit" | "token_limit";
+
 export interface RunSummary {
   id: string;
   task: string;
   mode: "full" | "readonly";
-  status: string;
+  status: RunStatus;
   step: number;
   totalTokens: number;
   suspectedInjection: boolean;
@@ -42,7 +44,21 @@ export interface RunEvent {
   ts: string;
 }
 
+/** A tool call that finished, with what it returned. */
+export interface ToolCall {
+  tool: string;
+  args: Record<string, unknown>;
+  write: boolean;
+  /** auto = a read, policy = a low-risk write; skipped = held, and not run because its turn was rejected or expired. */
+  approval: "auto" | "policy" | "approved" | "rejected" | "expired" | "skipped";
+  result: string;
+}
+
 export interface RunDetail extends RunSummary {
+  promptVersion: string;
+  toolCalls: ToolCall[];
+  attempts: number;
+  lastError: string | null;
   approvals: Approval[];
   events: RunEvent[];
 }
@@ -78,6 +94,9 @@ async function request<T>(path: string, init: { method?: string; body?: unknown 
 }
 
 export const api = {
+  runs: (limit: number) => request<{ runs: RunSummary[] }>(`/api/runs?limit=${limit}`).then((b) => b.runs),
+  startRun: (body: { task: string; readonly: boolean }) =>
+    request<{ run: RunSummary }>("/api/runs", { method: "POST", body }).then((b) => b.run),
   pendingApprovals: () => request<{ approvals: Approval[] }>("/api/approvals").then((b) => b.approvals),
   run: (id: string) => request<RunDetail>(`/api/runs/${encodeURIComponent(id)}`),
   decide: (id: string, body: { decision: "approved" | "rejected"; reason?: string; by: string }) =>
@@ -90,6 +109,7 @@ export const api = {
 /** TanStack Query keys: one place, so live events and components agree on them. */
 export const keys = {
   approvals: ["approvals"] as const,
+  runs: ["runs"] as const,
   run: (id: string) => ["run", id] as const,
   approvalExpiry: ["settings", "approval-expiry"] as const,
 };

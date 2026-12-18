@@ -8,11 +8,13 @@ import { afterEach, vi } from "vitest";
 import type { Approval } from "../lib/api";
 import { DeciderProvider } from "../lib/decider";
 import { LiveProvider } from "../lib/live-context";
+import { RunDrawerProvider } from "../lib/run-drawer";
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   localStorage.clear();
+  window.history.replaceState(null, "", "/");
 });
 
 type Reply = { status?: number; body: unknown };
@@ -73,7 +75,9 @@ export function renderWithProviders(ui: ReactNode) {
   const result = render(
     <QueryClientProvider client={queryClient}>
       <LiveProvider open={openFake}>
-        <DeciderProvider>{ui}</DeciderProvider>
+        <DeciderProvider>
+          <RunDrawerProvider>{ui}</RunDrawerProvider>
+        </DeciderProvider>
       </LiveProvider>
     </QueryClientProvider>,
   );
