@@ -2,6 +2,7 @@
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeAll, describe, expect, it } from "vitest";
+import { App } from "./App";
 import { RunDrawer } from "./components/run/RunDrawer";
 import { SystemCanvas } from "./components/system/SystemCanvas";
 import type { RunDetail, RunEvent, RunSummary } from "./lib/api";
@@ -222,6 +223,13 @@ describe("system canvas", () => {
     await user.click(within(system).getByRole("button", { name: "run_wait" }));
     expect(await screen.findByRole("dialog")).toBeInTheDocument();
     expect(window.location.search).toBe("?run=run_wait");
+  });
+
+  it("loads separately on the page, holding its place until then", async () => {
+    api([WAITING]);
+    renderWithProviders(<App />);
+    expect(await screen.findByRole("list", { name: "Parts of the system" })).toBeInTheDocument();
+    expect(screen.queryByText("Loading the diagram…")).not.toBeInTheDocument();
   });
 
   it("forgets the saved layout on Reset layout", async () => {
