@@ -1,7 +1,7 @@
 // Puts the live connection on the page: reloads stale data as events arrive, and tells the
 // top bar whether it's connected. Later steps (chat, canvas) subscribe to the events too.
 import { useQueryClient } from "@tanstack/react-query";
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { connectLive, staleKeys, type LiveEvent, type LiveStatus } from "./live";
 
 interface Live {
@@ -37,10 +37,12 @@ export function LiveProvider({ children, open }: { children: ReactNode; open?: (
     [queryClient, open],
   );
 
-  const subscribe = (fn: (event: LiveEvent) => void) => {
+  // Stable, so components can subscribe in an effect without re-subscribing on every render.
+  const subscribe = useCallback((fn: (event: LiveEvent) => void) => {
     listeners.current.add(fn);
     return () => void listeners.current.delete(fn);
-  };
+  }, []);
+  const value = useMemo(() => ({ status, subscribe }), [status, subscribe]);
 
-  return <LiveContext.Provider value={{ status, subscribe }}>{children}</LiveContext.Provider>;
+  return <LiveContext.Provider value={value}>{children}</LiveContext.Provider>;
 }

@@ -56,6 +56,8 @@ export interface ToolCall {
 
 export interface RunDetail extends RunSummary {
   promptVersion: string;
+  /** The tools the model was offered (read-only runs get no write tools). */
+  toolsOffered: string[];
   toolCalls: ToolCall[];
   attempts: number;
   lastError: string | null;

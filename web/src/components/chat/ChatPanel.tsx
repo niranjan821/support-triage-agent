@@ -1,15 +1,14 @@
 // The chat: a feed of runs, not a conversation (design decision 6). Each message starts its own
 // run; the feed shows the latest runs from anywhere (this page, the CLI, the evals), newest last.
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { api, keys } from "../../lib/api";
+import { useRecentRuns } from "../../lib/queries";
 import { RunCard } from "./RunCard";
-
-export const FEED_LIMIT = 10;
 
 export function ChatPanel() {
   const queryClient = useQueryClient();
-  const { data: runs, isPending, isError, refetch } = useQuery({ queryKey: keys.runs, queryFn: () => api.runs(FEED_LIMIT) });
+  const { data: runs, isPending, isError, refetch } = useRecentRuns();
   const [task, setTask] = useState("");
   const [readonly, setReadonly] = useState(false);
   const feed = useRef<HTMLDivElement>(null);

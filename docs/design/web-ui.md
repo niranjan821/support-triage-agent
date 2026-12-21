@@ -1,6 +1,6 @@
 # Design: web interface
 
-**Status:** approved, being built (steps 1–5 done) · **Date:** 2026-12-16
+**Status:** approved, being built (steps 1–6 done) · **Date:** 2026-12-16
 
 ## Problem
 
@@ -108,6 +108,15 @@ Two changes from the sketch: the Gemini edge is labelled "model call" (Gemini *r
 
 Node positions can be dragged and are saved in the browser.
 
+**As built (step 6):**
+
+- **One run at a time.** The canvas follows the run open in the drawer; otherwise the newest run still going (queued, working or waiting); otherwise the newest run. The header says which ("Following run_x: paused at step 2, waiting for 2 approvals"), and the id opens the drawer. Lighting every run at once was noisy with several going.
+- **No Audit log box.** Events are saved in Postgres next to the run (`run_events`), so the Run state box says "runs + events · postgres". `logs/audit.jsonl` still exists but isn't where the page reads from.
+- **Flashes vs states.** Each event of the followed run lights the lines it used for about a second (`linesFor` in `web/src/lib/system.ts`; every event also lights Run state, since it's saved there). Overlapping events keep a shared line lit until the last ends (a count per line). What lasts (Agent loop working or paused, Human approval waiting, the call and token counts) comes from the same queries as the rest of the page, so it's right after a reload; a missed flash costs nothing.
+- **Human approval counts everything waiting**, not only the followed run's, so it matches the approvals panel.
+- **Motion:** lit lines get moving dashes, except for people whose system asks for reduced motion (`prefers-reduced-motion`), who get the colour only.
+- **Drawn with React Flow 13** (`@xyflow/react`): each line leaves its box at its own point, and curves, so labels don't collide. Positions are saved in `localStorage` when a drag ends; **Reset layout** forgets them. A hidden list says the same in words for screen readers ("Help center: vector search (in use now)"), and tests read it, since jsdom can't lay out the drawing.
+
 ## Tests
 
 - **API:** every route, with PGlite in memory and the fake model and tools (same pattern as `tests/cli.test.ts`), using Hono's `app.request()` (no port needed).
@@ -124,7 +133,7 @@ Each step is reviewed before it's committed.
 3. ✅ Event hub and `/api/events` (SSE), model text in `model_call`; tests
 4. ✅ Web app shell, design direction, approvals panel
 5. ✅ Chat panel and run drawer
-6. Live architecture canvas
+6. ✅ Live architecture canvas
 7. Polish, Playwright test, `docs/demo.md` and README screenshots
 
 ## Open questions

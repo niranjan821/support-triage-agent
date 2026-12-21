@@ -19,7 +19,7 @@ function review(runId: string, step: number) {
 export function RunCard({ summary }: { summary: RunSummary }) {
   const { open } = useRunDrawer();
   const { data } = useQuery({ queryKey: keys.run(summary.id), queryFn: () => api.run(summary.id) });
-  const run: RunDetail = data ?? { ...summary, promptVersion: "", toolCalls: [], attempts: 0, lastError: null, approvals: [], events: [] };
+  const run: RunDetail = data ?? { ...summary, promptVersion: "", toolsOffered: [], toolCalls: [], attempts: 0, lastError: null, approvals: [], events: [] };
   const status = STATUS[run.status];
   const final = isFinal(run.status);
   const waiting = run.approvals.filter((a) => a.status === "pending");

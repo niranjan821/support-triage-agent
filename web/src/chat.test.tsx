@@ -27,6 +27,7 @@ function run(over: Partial<RunDetail> & Pick<RunDetail, "id">): RunDetail {
     createdAt: T0,
     updatedAt: T0,
     promptVersion: "a1b2c3",
+    toolsOffered: ["get_case", "search_knowledge_base", "send_reply"],
     toolCalls: [],
     attempts: 1,
     lastError: null,
