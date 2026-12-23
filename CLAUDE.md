@@ -14,6 +14,7 @@ AI agent that triages support cases for Ledgerly, a fictional invoicing SaaS. It
 - `src/server/`: HTTP API (Hono) over the same functions as the CLI; `createApp({ db, deps, schedule })` builds it without a port, so tests use `app.request()` with the fakes. `main.ts` connects Gemini + MCP once (`src/agent/connect.ts`) and runs the scheduler and worker loop in the same process. `views.ts` keeps the model conversation and prompt out of responses. `events.ts` is the event hub behind `GET /api/events` (SSE): one reader of `run_events` per server, holding at gaps because ids commit out of order. Design: `docs/design/web-ui.md`
 - `web/`: the React app (Vite, Tailwind, TanStack Query). `src/lib/live.ts` is the one event stream (events mark data stale, the API supplies it); `src/components/approvals/` the approvals panel, `src/components/chat/` the run feed and input, `src/components/run/` the run drawer (`?run=` in the URL), `src/components/system/` the live architecture canvas (React Flow; its rules in `src/lib/system.ts`). Tests next to the code (`*.test.tsx`, jsdom), with a fake `fetch` and `EventSource` (`src/test/helpers.tsx`)
 - `tests/fakes.ts`: fake model and tools for testing the loop without an API key
+- `tests/e2e/`: the Playwright test (`npm run e2e`): the built page and the real API on a port, with the fakes and PGlite in memory (`server.ts`)
 - `evals/`: scenario evals (code checks plus an LLM judge), each driven through real pauses (`evals/pause.ts`: reopen everything, then approve, reject or expire per the case's `decide` rule); CI fails below an 85% pass rate
 
 ## Commands
@@ -35,6 +36,7 @@ npm run serve                 # API server on PORT (default 8787), with its own 
 npm run mcp                   # run the MCP server alone
 npm run eval                  # npm run eval -- --only <name>
 npm test                      # unit tests, no API key needed
+npm run e2e                   # browser test with fakes (PLAYWRIGHT_CHANNEL=msedge to use an installed browser)
 npm run typecheck             # server and web app
 ```
 

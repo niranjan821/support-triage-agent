@@ -13,3 +13,7 @@ misc
 
 # Built web app (npm run build)
 dist
+
+# Playwright results (npm run e2e)
+test-results
+playwright-report

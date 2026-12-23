@@ -123,7 +123,7 @@ Node positions can be dragged and are saved in the browser.
 - **API:** every route, with PGlite in memory and the fake model and tools (same pattern as `tests/cli.test.ts`), using Hono's `app.request()` (no port needed).
 - **Event hub:** new rows reach a stream; `Last-Event-ID` replays what was missed; no query while nobody is connected; duplicates are dropped.
 - **Components:** Vitest + Testing Library for the approvals panel (decide, reject with reason, expired error) and the run drawer.
-- **End to end (step 7):** one Playwright test with the fakes: start a run, see it pause, approve, see it finish.
+- **End to end (step 7):** one Playwright test with the fakes (`npm run e2e`, `tests/e2e/`): start a run from the chat, see it pause, approve it (answering "Who's deciding?"), see it finish, then open the drawer and reload its link. `tests/e2e/server.ts` is the real API and the built page on a port, with PGlite in memory and the fake model, which picks its turn by how many model turns the conversation has, so every run gets the whole script. No retries: a flaky test should show. Runs in CI with Chromium; locally `PLAYWRIGHT_CHANNEL=msedge` uses an installed browser.
 
 ## Build order
 
