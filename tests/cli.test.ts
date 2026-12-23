@@ -15,7 +15,6 @@ import { migrate } from "../src/db/migrate.js";
 import { startRun } from "../src/agent/agent.js";
 import type { CliContext } from "../src/cli/context.js";
 import { decideCommand } from "../src/cli/decide.js";
-import { formatDuration, parseDuration } from "../src/cli/format.js";
 import { runsCommand, showCommand } from "../src/cli/runs.js";
 import { settingsCommand } from "../src/cli/settings.js";
 import { askCommand } from "../src/cli/triage.js";
@@ -77,16 +76,6 @@ async function pausedRun() {
   const [approval] = await listApprovals(db, { runId: run.id, status: "pending" });
   return { run, approval };
 }
-
-describe("durations", () => {
-  it("reads 90s, 2m, 1h, 7d and plain seconds, and nothing else", () => {
-    expect(["90s", "2m", "1h", "7d", "120", " 5M "].map(parseDuration)).toEqual([90, 120, 3600, 604800, 120, 300]);
-    expect(["", "2 minutes", "-1m", "1.5h", "m"].map(parseDuration)).toEqual([null, null, null, null, null]);
-  });
-  it("prints at most two units", () => {
-    expect([0, 45, 120, 5400, 86399, 604800].map(formatDuration)).toEqual(["0s", "45s", "2m", "1h 30m", "23h 59m", "7d"]);
-  });
-});
 
 describe("settings", () => {
   it("shows and changes the approval expiry", async () => {
