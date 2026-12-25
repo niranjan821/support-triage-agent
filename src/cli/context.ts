@@ -8,10 +8,8 @@ import type { AdvanceDeps } from "../runs/advance.js";
 /** Prints one line (or several joined by \n). */
 export type Out = (text: string) => void;
 
-export interface Connection {
-  deps: AdvanceDeps;
-  close(): Promise<void>;
-}
+import type { Connection } from "../agent/connect.js";
+export type { Connection };
 
 export interface CliContext {
   db: Db;

@@ -26,14 +26,6 @@ const TWO_WRITES: ScriptedTurn[] = [
 
 let dir: string;
 let opened: number;
-beforeEach(async () => {
-  dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "eval-pause-")), "runs");
-  const db = await openDb({ engine: "pglite", dir });
-  await migrate(db);
-  await db.close();
-  opened = 0;
-});
-afterEach(() => fs.rmSync(path.dirname(dir), { recursive: true, force: true }));
 
 /** Like the eval: a fresh database handle per session. The model and tools are the same fakes throughout. */
 function harness(script: ScriptedTurn[]) {
@@ -60,6 +52,16 @@ describe("eval pause rules", () => {
 });
 
 describe("runWithPauses", () => {
+  // A fresh database on disk per test: only these tests need one, so the pure tests above don't wait for Postgres to start.
+  beforeEach(async () => {
+    dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "eval-pause-")), "runs");
+    const db = await openDb({ engine: "pglite", dir });
+    await migrate(db);
+    await db.close();
+    opened = 0;
+  });
+  afterEach(() => fs.rmSync(path.dirname(dir), { recursive: true, force: true }));
+
   it("closes and reopens everything at a pause, then approves and finishes", async () => {
     const h = harness(TRIAGE);
     const r = await h.run();

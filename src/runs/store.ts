@@ -335,8 +335,44 @@ export async function appendEvents(tx: Queryable, runId: string, events: RunEven
   }
 }
 
-export async function listEvents(db: Queryable, runId: string): Promise<(RunEvent & { ts: Date })[]> {
-  return db.query("select type, data, ts from run_events where run_id = $1 order by id", [runId]);
+/** A saved event. `id` is the run_events row id: increasing, and what the live stream uses as its event id. */
+export interface StoredEvent extends RunEvent {
+  id: number;
+  ts: Date;
+}
+
+export async function listEvents(db: Queryable, runId: string): Promise<StoredEvent[]> {
+  // bigserial comes back as a string from pg; ids stay far below 2^53, so a number is safe.
+  const rows = await db.query<{ id: string | number; type: string; data: Record<string, unknown>; ts: Date }>(
+    "select id, type, data, ts from run_events where run_id = $1 order by id",
+    [runId],
+  );
+  return rows.map((r) => ({ ...r, id: Number(r.id) }));
+}
+
+/** A saved event with the run it belongs to: what the live stream sends. */
+export interface FeedEvent extends StoredEvent {
+  runId: string;
+}
+
+/**
+ * Events of every run with an id above `afterId`, oldest first, skipping the ids in `exclude`
+ * (ones the caller has already sent). For the live stream and its reconnects.
+ */
+export async function eventsAfter(db: Queryable, afterId: number, opts: { exclude?: number[]; limit?: number } = {}): Promise<FeedEvent[]> {
+  const rows = await db.query<{ id: string | number; run_id: string; type: string; data: Record<string, unknown>; ts: Date }>(
+    `select id, run_id, type, data, ts from run_events
+     where id > $1 and not (id = any($2::bigint[]))
+     order by id limit $3`,
+    [afterId, opts.exclude ?? [], opts.limit ?? 500],
+  );
+  return rows.map((r) => ({ id: Number(r.id), runId: r.run_id, type: r.type, data: r.data, ts: r.ts }));
+}
+
+/** The newest event id, or 0 if there are none: where a stream that starts "from now" begins. */
+export async function lastEventId(db: Queryable): Promise<number> {
+  const [row] = await db.query<{ id: string | number | null }>("select max(id) as id from run_events");
+  return Number(row?.id ?? 0);
 }
 
 export const isFinal = (run: Run) => FINAL_STATUSES.has(run.status);

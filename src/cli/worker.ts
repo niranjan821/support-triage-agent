@@ -37,10 +37,18 @@ export interface Worker {
   stop(): Promise<void>;
 }
 
-/** Start sweeping every intervalMs. The first sweep runs at once. */
-export function startWorker(ctx: Pick<CliContext, "db" | "out">, deps: AdvanceDeps, opts: { intervalMs: number }): Worker {
+/**
+ * Start sweeping every intervalMs. The first sweep runs at once.
+ * Pass `scheduler` to share one with other code in the process (the API server does), so a
+ * run is never advanced twice at once here; otherwise the worker makes its own.
+ */
+export function startWorker(
+  ctx: Pick<CliContext, "db" | "out">,
+  deps: AdvanceDeps,
+  opts: { intervalMs: number; scheduler?: ReturnType<typeof localScheduler> },
+): Worker {
   const { db, out } = ctx;
-  const scheduler = localScheduler(db, deps, onError(out), onAdvanced(out));
+  const scheduler = opts.scheduler ?? localScheduler(db, deps, onError(out), onAdvanced(out));
   let current: Promise<SweepResult> | null = null;
   let timer: NodeJS.Timeout | undefined;
   let stopped = false;

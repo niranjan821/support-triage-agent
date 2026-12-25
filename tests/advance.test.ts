@@ -9,7 +9,7 @@ vi.hoisted(async () => {
 import { openDb, type Db } from "../src/db/client.js";
 import { migrate } from "../src/db/migrate.js";
 import { driveRun, READONLY_NOTE, runAgent, startRun, SYSTEM_PROMPT, type Approver } from "../src/agent/agent.js";
-import { advanceRun, idempotencyKey, type AdvanceDeps, type PendingTurn, type ToolCallRecord } from "../src/runs/advance.js";
+import { advanceRun, idempotencyKey, MODEL_TEXT_LIMIT, type AdvanceDeps, type PendingTurn, type ToolCallRecord } from "../src/runs/advance.js";
 import { IDEMPOTENT_TOOL } from "../src/mcp/meta.js";
 import { decide, expireApprovals, listApprovals } from "../src/runs/approvals.js";
 import { claimLease, getRun, listEvents, promptVersion } from "../src/runs/store.js";
@@ -74,6 +74,10 @@ describe("a run from start to finish", () => {
     expect(types).toEqual(expect.arrayContaining(["approval_requested", "run_paused", "approval_decided", "run_resumed"]));
     expect(types[0]).toBe("run_start");
     expect(types.at(-1)).toBe("run_end");
+
+    // What the model said each turn, for the live view: nothing on a turn that only called tools.
+    const said = (await listEvents(db, run.id)).filter((e) => e.type === "model_call").map((e) => e.data.text);
+    expect(said).toEqual(["Looking up the case.", undefined, "Priority P2. Replied with the QB-401 fix. Sources: [KB-003]"]);
   });
 
   it("a rejected write doesn't run, and the model is told", async () => {
@@ -543,5 +547,18 @@ describe("a run keeps what it started with", () => {
     const ended = await advanceRun(db, run.id, deps(model, fewer));
     expect(ended).toMatchObject({ status: "failed", error: "Tools no longer available: send_reply" });
     expect(model.calls).toBe(0);
+  });
+});
+
+describe("model text in events", () => {
+  it("keeps the model's text in model_call, clipped to MODEL_TEXT_LIMIT", async () => {
+    const model = fakeModel([{ text: "x".repeat(MODEL_TEXT_LIMIT + 500) }]);
+    const run = await start(model, fakeTools());
+    await advanceRun(db, run.id, { model, tools: fakeTools() });
+    const [call] = (await listEvents(db, run.id)).filter((e) => e.type === "model_call");
+    const text = call.data.text as string;
+    expect(text).toHaveLength(MODEL_TEXT_LIMIT);
+    expect(text.endsWith("…")).toBe(true);
+    expect((await getRun(db, run.id))!.answer).toHaveLength(MODEL_TEXT_LIMIT + 500); // the answer itself isn't clipped
   });
 });
